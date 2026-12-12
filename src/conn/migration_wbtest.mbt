@@ -285,3 +285,32 @@ test "retire_prior_to retires what it names, the id in use with it" {
   )
   assert_true(conn.phase is Closing)
 }
+
+///|
+test "path randomness is only drawn when a move needs a fresh challenge" {
+  let (base, client, conn) = settled()
+  let mut draws = 0
+  let server = {
+    ..base,
+    rand: n => {
+      draws += 1
+      Bytes::make(n, draws.to_byte())
+    },
+  }
+  server.recv(client.packet(Application, [Ping]), from, 3000L)
+  let challenge = b"12345678"
+  server.recv(
+    client.packet(Application, [PathChallenge(challenge)]),
+    "probe",
+    3001L,
+  )
+  assert_eq(draws, 0)
+  server.recv(client.packet(Application, [Ping]), "moved", 3002L)
+  assert_eq(draws, 1)
+  assert_eq(conn.path.challenge(), Bytes::make(8, 1))
+  server.recv(client.packet(Application, [Ping]), "moved", 3003L)
+  assert_eq(draws, 1)
+  server.recv(client.packet(Application, [Ping]), "again", 3004L)
+  assert_eq(draws, 2)
+  assert_eq(conn.path.challenge(), Bytes::make(8, 2))
+}

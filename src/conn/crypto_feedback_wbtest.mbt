@@ -238,7 +238,7 @@ test "an ACK of the original Initial settles its early probe without a second sa
 }
 
 ///|
-test "the probe declines wrong-address duplicates, PINGs and concurrent Initial progress" {
+test "the probe declines wrong-address duplicates, off-path PINGs and concurrent Initial progress" {
   let server = new_server()
   let client = make_client()
   let hello = client.poll_out(1000L)
@@ -250,10 +250,10 @@ test "the probe declines wrong-address duplicates, PINGs and concurrent Initial 
   let other = repeat_hello(client, hello[0])
   server.recv(other, "other", 201_000L)
   drain(server, 201_000L) |> ignore
-  assert_true(conn.initial_probe is None)
-  server.recv(assert_only(client.probe(211_000L)), from, 211_000L)
+  assert_eq(conn.initial_out.probes, 0)
+  server.recv(assert_only(client.probe(211_000L)), "other", 211_000L)
   drain(server, 211_000L) |> ignore
-  assert_true(conn.initial_probe is None)
+  assert_eq(conn.initial_out.probes, 0)
   let (frames, _) = recv_long(hello[0], client.initial_tx).unwrap()
   let ack : @frame.Frame = Ack(largest=0UL, delay=0UL, first_range=0UL, ranges=[])
   let pn = client.core.next_packet_number(Level::Initial)
@@ -263,7 +263,7 @@ test "the probe declines wrong-address duplicates, PINGs and concurrent Initial 
     221_000L,
   )
   assert_true(conn.crypto_rtt.sampled())
-  assert_true(conn.initial_probe is None)
+  assert_eq(conn.initial_out.probes, 0)
   let response = assert_only(drain(server, 221_000L))
   let (response_frames, _) = recv_long(response, client.initial_rx).unwrap()
   assert_false(response_frames.any(f => f is Crypto(..)))

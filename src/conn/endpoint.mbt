@@ -156,6 +156,7 @@ fn[A] Endpoint::open(
         None => self.fresh_cid()
       }
       let pending : Pending = {
+        feedback: New,
         config,
         rand: self.rand,
         wall,
@@ -339,7 +340,7 @@ pub fn[A : Eq] Endpoint::recv(
         None => return self.reset_unknown(datagram, from)
       }
   }
-  conn.on_datagram(datagram, from, (self.rand)(8), now)
+  conn.on_datagram(datagram, from, self.rand, now)
   self.supply_ids(conn)
   self.note(conn)
 }
@@ -546,9 +547,11 @@ pub fn[A] Endpoint::tick(self : Endpoint[A], now : Int64) -> Unit {
           let _ = conn.sender.on_pto_timeout(now)
           conn.tick_lanes(now)
           conn.tick_path(now)
-          let pto = conn.sender.recovery.pto()
-          conn.initial_out.tick(now, pto)
-          conn.handshake_out.tick(now, pto)
+          if !conn.handshake_gone {
+            let pto = conn.crypto_pto()
+            conn.initial_out.tick(now, pto, remember=true)
+            conn.handshake_out.tick(now, pto, remember=true)
+          }
         }
       Closing | Draining => if now >= conn.close_at { expired.push(cid) }
     }

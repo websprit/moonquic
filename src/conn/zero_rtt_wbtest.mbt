@@ -40,7 +40,7 @@ test "a server takes a 0-rtt datagram under the early keys" {
   let frames : Array[@frame.Frame] = [@frame.Datagram(data=b"early")]
   // The client addresses the server's id and calls itself the peer's.
   let packet = send_zero_rtt(cid, peer_cid, 0L, 4, frames, keys)
-  conn.on_datagram(packet, "peer", b"nonce", 0L)
+  conn.on_datagram(packet, "peer", fake_rand(17), 0L)
   assert_eq(conn.take_datagrams(), [b"early"])
 }
 
@@ -60,6 +60,6 @@ test "without early keys a 0-rtt packet is dropped, not a connection error" {
   // No install_zero_rtt: the packet cannot be opened and is dropped.
   let frames : Array[@frame.Frame] = [@frame.Datagram(data=b"early")]
   let packet = send_zero_rtt(cid, peer_cid, 0L, 4, frames, keys)
-  conn.on_datagram(packet, "peer", b"nonce", 0L)
+  conn.on_datagram(packet, "peer", fake_rand(17), 0L)
   assert_eq(conn.take_datagrams().length(), 0)
 }

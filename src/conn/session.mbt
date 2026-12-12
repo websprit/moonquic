@@ -237,8 +237,6 @@ pub struct Session[A] {
   priv initial_out : Outbox
   priv handshake_out : Outbox
   priv crypto_rtt : @recovery.Rtt
-  /// Original server Initial PN, its duplicate's PN and send time.
-  priv mut initial_probe : (Int64, Int64, Int64)?
   priv mut app_crypto_at : UInt64
   priv app_cipher : ((@crypto.Keys) -> @crypto.Suite?)?
   priv mut suite : @crypto.Suite
@@ -354,7 +352,6 @@ fn[A] Session::new(
     initial_out: Outbox::new(),
     handshake_out: Outbox::new(),
     crypto_rtt: @recovery.Rtt::new(),
-    initial_probe: None,
     app_crypto_at: 0UL,
     app_cipher,
     suite: @crypto.suite,
@@ -772,7 +769,7 @@ fn[A : Eq] Session::on_datagram(
   self : Session[A],
   datagram : Bytes,
   from : A,
-  nonce : Bytes,
+  path_rand : (Int32) -> Bytes,
   now : Int64,
 ) -> Unit raise {
   // What counts against this path's budget is what came from it (RFC 9000 §8.1). The address on
@@ -787,7 +784,7 @@ fn[A : Eq] Session::on_datagram(
   while at < datagram.length() && self.phase != Draining {
     let view = datagram[at:]
     if (view[0].to_int() & 0x80) == 0 {
-      self.on_app(view.to_owned(), from, nonce, datagram.length(), now)
+      self.on_app(view.to_owned(), from, path_rand, datagram.length(), now)
       break
     }
     guard @packet.read_header(view) is Some((h, tail)) else { break }
@@ -797,7 +794,8 @@ fn[A : Eq] Session::on_datagram(
     at = at + size
     match h.packet_type {
       @packet.Kind::Initial => self.on_initial(packet, now, from == self.peer)
-      @packet.Kind::Handshake => self.on_handshake(packet, now)
+      @packet.Kind::Handshake =>
+        self.on_handshake(packet, now, from == self.peer)
       @packet.Kind::ZeroRtt => self.on_zero_rtt(packet, now)
       // A server sends no Retry to itself.
       _ => ()
@@ -908,7 +906,23 @@ fn[A] Session::on_initial(
     self.tls is Some(_) &&
     pn > space.largest_received()
   match self.pending {
-    Some(_) => self.on_first_crypto(frames, pn, now)
+    Some(p) => {
+      self.on_first_crypto(frames, pn, now)
+      if self.pending is Some(_) && !(p.feedback is Done) {
+        // A nonempty run beyond the read cursor proves there is a hole.
+        // A contiguous prefix alone, an ACK or any other path is not a
+        // reason to send a delayed probe.
+        p.feedback = if same_peer &&
+          pn == space.largest_received() &&
+          frames.any(f => f is Crypto(data~, ..) && data.length() > 0) &&
+          !frames.any(f => f is (Ack(..) | AckEcn(..))) &&
+          self.core.conn.crypto_stream(Initial).buffered() > 0UL {
+          Acknowledge
+        } else {
+          Done
+        }
+      }
+    }
     None =>
       match self.tls {
         Some(tls) => self.on_crypto(tls, Level::Initial, frames, pn, now)
@@ -920,7 +934,7 @@ fn[A] Session::on_initial(
   }
   self.on_frames(Level::Initial, frames, now)
   if followup {
-    self.probe_client_hello(space, frames, now)
+    self.request_crypto_probe(Initial, space, frames, now)
   }
 }
 
@@ -929,6 +943,7 @@ fn[A] Session::on_handshake(
   self : Session[A],
   datagram : Bytes,
   now : Int64,
+  same_peer : Bool,
 ) -> Unit raise {
   guard self.hs_rx is Some(keys) && !self.handshake_gone else { return }
   let space = self.core.conn.space(Level::Handshake)
@@ -952,7 +967,12 @@ fn[A] Session::on_handshake(
   guard self.admit(Level::Handshake, frames, now) else { return }
   // A Handshake packet the peer could only have sent from the address it claims proves that
   // address, which lifts the amplification limit (RFC 9000 §8.1).
-  self.validated = true
+  if same_peer {
+    self.validated = true
+  }
+  let followup = same_peer &&
+    self.tls is Some(_) &&
+    pn > space.largest_received()
   match self.tls {
     Some(tls) => {
       // RFC 9001 §4.9.1: a server is done with the Initial keys at its first Handshake packet.
@@ -968,6 +988,9 @@ fn[A] Session::on_handshake(
   // Retire its send timestamps only after applying that ACK.
   defer (if self.handshake_gone { self.handshake_out.clear() })
   self.on_frames(Level::Handshake, frames, now)
+  if followup {
+    self.request_crypto_probe(Handshake, space, frames, now)
+  }
 }
 
 ///|
@@ -1015,7 +1038,7 @@ fn[A : Eq] Session::on_app(
   self : Session[A],
   datagram : Bytes,
   from : A,
-  nonce : Bytes,
+  path_rand : (Int32) -> Bytes,
   size : Int32,
   now : Int64,
 ) -> Unit raise {
@@ -1057,7 +1080,15 @@ fn[A : Eq] Session::on_app(
   let frames = if from == self.peer {
     frames
   } else {
-    self.on_other_path(frames, pn > largest, from, addressed, nonce, size, now)
+    self.on_other_path(
+      frames,
+      pn > largest,
+      from,
+      addressed,
+      path_rand,
+      size,
+      now,
+    )
   }
   self.ids.heard_on = addressed
   // RFC 9001 §4.1.3: TLS keeps speaking at 1-RTT, and what it says there is a key update or a

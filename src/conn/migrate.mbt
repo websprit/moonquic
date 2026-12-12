@@ -76,12 +76,14 @@ fn[A] Session::on_other_path(
   newest : Bool,
   from : A,
   addressed : Bytes,
-  nonce : Bytes,
+  path_rand : (Int32) -> Bytes,
   size : Int32,
   now : Int64,
 ) -> Array[@frame.Frame] {
   if self.phase == Active && newest && !frames.iter().all(is_probing) {
-    self.move_to(from, addressed, nonce, size, now)
+    // Only a newly challenged path needs entropy. The server's random
+    // source may be an OS call, even to draw eight bytes.
+    self.move_to(from, addressed, path_rand(8), size, now)
     return frames
   }
   let budget = amplification * size.to_int64()

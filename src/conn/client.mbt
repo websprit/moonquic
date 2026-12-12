@@ -694,7 +694,7 @@ fn Client::handshake_packet(
   let pn = self.core.next_packet_number(level)
   if run is Some(sent) {
     // What this packet carries goes out again when the probe timeout fires.
-    outbox.flight[pn] = sent
+    outbox.flight[pn] = (sent, now)
     outbox.deadline = now + self.sender.recovery.pto()
   }
   Some(self.seal_level(level, pn, frames))

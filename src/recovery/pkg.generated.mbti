@@ -85,6 +85,7 @@ pub impl Control for Cubic
 pub struct Flight {
   mut packets : Array[Sent]
   mut largest_acked : Int64
+  // private fields
 }
 pub fn Flight::largest_acked(Self) -> Int64
 pub fn Flight::lost(Self, Int64, packets~ : Int64, time~ : Int64) -> Array[Sent]

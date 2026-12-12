@@ -202,12 +202,13 @@ pub(all) struct Sent {
 pub struct Flight {
   mut packets : Array[Sent]
   mut largest_acked : Int64
+  priv mut ordered : Bool
 }
 
 ///|
 /// A fresh flight, with nothing outstanding.
 pub fn Flight::new() -> Flight {
-  { packets: [], largest_acked: -1L, }
+  { packets: [], largest_acked: -1L, ordered: true, }
 }
 
 ///|
@@ -218,7 +219,47 @@ pub fn Flight::on_sent(
   at~ : Int64,
   size~ : Int64,
 ) -> Unit {
+  let n = self.packets.length()
+  if n == 0 {
+    self.ordered = true
+  } else if pn < self.packets[n - 1].pn {
+    self.ordered = false
+  }
   self.packets.push({ pn, at, size, })
+}
+
+///|
+/// Packet numbers increase in send order. Test only the eligible prefix,
+/// compact holes in place, then move the untouched suffix once. Preserve
+/// the general Flight API for callers supplying out-of-order numbers.
+#locals(remove)
+fn Flight::remove_through(
+  self : Flight,
+  largest : Int64,
+  remove : (Sent) -> Bool,
+) -> Unit {
+  let a = self.packets
+  let mut read = 0
+  let mut write = 0
+  while read < a.length() {
+    let p = a[read]
+    if self.ordered && p.pn > largest {
+      break
+    }
+    if !remove(p) {
+      if write != read {
+        a[write] = p
+      }
+      write += 1
+    }
+    read += 1
+  }
+  if write == 0 && read > 0 && read == a.length() {
+    self.packets = []
+  } else if write < read {
+    a[read:].blit_to(a, dst_offset=write)
+    a.truncate(a.length() - (read - write))
+  }
 }
 
 ///|
@@ -237,27 +278,16 @@ pub fn Flight::on_ack(self : Flight, ranges : Array[(Int64, Int64)]) -> Int64 {
   if largest > self.largest_acked {
     self.largest_acked = largest
   }
-  let kept : Array[Sent] = []
   let mut freed = 0L
-  for p in self.packets {
-    if p.pn > largest {
-      kept.push(p)
-      continue
-    }
-    let mut acked = false
+  self.remove_through(largest, p => {
     for r in ranges {
       if p.pn >= r.0 && p.pn <= r.1 {
-        acked = true
-        break
+        freed += p.size
+        return true
       }
     }
-    if acked {
-      freed = freed + p.size
-    } else {
-      kept.push(p)
-    }
-  }
-  self.packets = kept
+    false
+  })
   freed
 }
 
@@ -275,18 +305,22 @@ pub fn Flight::lost(
   time~ : Int64,
 ) -> Array[Sent] {
   let lost : Array[Sent] = []
-  let kept : Array[Sent] = []
-  for p in self.packets {
+  let limit = if packets < 0L {
+    0x7FFF_FFFF_FFFF_FFFFL
+  } else {
+    self.largest_acked
+  }
+  self.remove_through(limit, p => {
     let by_order = self.largest_acked >= 0L &&
       self.largest_acked - p.pn >= packets
     let by_time = self.largest_acked > p.pn && now - p.at >= time
     if by_order || by_time {
       lost.push(p)
+      true
     } else {
-      kept.push(p)
+      false
     }
-  }
-  self.packets = kept
+  })
   lost
 }
 
@@ -296,6 +330,9 @@ pub fn Flight::time_of(self : Flight, pn : Int64) -> Int64? {
   for p in self.packets {
     if p.pn == pn {
       return Some(p.at)
+    }
+    if self.ordered && p.pn > pn {
+      break
     }
   }
   None

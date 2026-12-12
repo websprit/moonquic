@@ -479,7 +479,10 @@ pub fn[A] Session::send_on(
 /// `None` when no path has anything waiting. What a lost packet carried goes first, then a probe
 /// the path owes.
 pub fn[A] Session::poll_lane(self : Session[A], now : Int64) -> (Bytes, A)? {
-  self.flush_lanes(now)
+  // Path zero always exists and uses the ordinary sender.
+  if self.lanes.length() > 1 {
+    self.flush_lanes(now)
+  }
   guard self.lane_out.length() > 0 else { return None }
   Some(self.lane_out.remove(0))
 }
@@ -503,6 +506,7 @@ fn[A] Session::flush_lanes(self : Session[A], now : Int64) -> Unit {
 /// its two oldest packets back in line, and the next `poll_lane` sends them. A path that has
 /// nothing outstanding does nothing, so the timer costs a comparison per idle path.
 fn[A] Session::tick_lanes(self : Session[A], now : Int64) -> Unit {
+  guard self.lanes.length() > 1 else { return }
   for path in self.lanes.keys().collect() {
     guard path != 0UL else { continue }
     guard self.lanes.get(path) is Some(lane) else { continue }

@@ -366,11 +366,7 @@ pub fn number(full_pn : Int64, largest_acked : Int64?, size? : Int32) -> Bytes {
     Some(n) => n
     None => number_size(full_pn, largest_acked)
   }
-  let buf = Buffer()
-  for i = nb - 1; i >= 0; i = i - 1 {
-    buf.write_byte((full_pn >> (i * 8)).to_byte())
-  }
-  buf.to_bytes()
+  Bytes::makei(nb, i => (full_pn >> ((nb - 1 - i) * 8)).to_byte())
 }
 
 ///|
@@ -541,14 +537,22 @@ pub(all) struct Short {
 /// then the destination connection ID with no length prefix. The (protected)
 /// packet number follows, encoded separately.
 pub fn encode_short(h : Short) -> Bytes {
+  h.prefix(h.pn_length, b""[:])
+}
+
+///|
+fn Short::prefix(self : Short, size : Int32, number : BytesView) -> Bytes {
   let first = 0x40 |
-    (if h.spin { 0x20 } else { 0 }) |
-    (if h.key_phase { 0x04 } else { 0 }) |
-    ((h.pn_length - 1) & 0x03)
-  let buf = Buffer()
-  buf.write_byte(first.to_byte())
-  buf.write_bytesview(h.dcid[:])
-  buf.to_bytes()
+    (if self.spin { 0x20 } else { 0 }) |
+    (if self.key_phase { 0x04 } else { 0 }) |
+    ((size - 1) & 0x03)
+  let at = 1 + self.dcid.length()
+  let out : FixedArray[Byte] = FixedArray::make(at + number.length(), 0)
+  out[0] = first.to_byte()
+  out.blit_from_bytes(1, self.dcid, 0, self.dcid.length())
+  out.blit_from_bytesview(at, number)
+  // The fresh header is immutable from here.
+  out.unsafe_reinterpret_as_bytes()
 }
 
 ///|
@@ -581,10 +585,7 @@ pub fn read_short(b : BytesView, dcid_len : Int32) -> (Short, Int32)? {
 /// with. A short header has no length field: the payload runs to the end of the
 /// datagram.
 pub fn Short::header(self : Short, number : BytesView) -> Bytes {
-  let buf = Buffer()
-  buf.write_bytesview(encode_short({ ..self, pn_length: number.length(), })[:])
-  buf.write_bytesview(number)
-  buf.to_bytes()
+  self.prefix(number.length(), number)
 }
 
 ///|

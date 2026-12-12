@@ -77,10 +77,21 @@ fn choose_version(
 }
 
 ///|
+/// Only the pre-TLS server can be stuck with an out-of-order ClientHello
+/// and no outgoing CRYPTO to carry feedback on its next PTO.
+priv enum HelloFeedback {
+  New
+  Acknowledge
+  Wait(Int64)
+  Done
+}
+
+///|
 /// What a connection needs to open its handshake once the first flight has been read: the TLS
 /// configuration, its randomness and clock, and the transport parameters other than
 /// `version_information`, whose Chosen Version is the decision this file makes.
 priv struct Pending {
+  mut feedback : HelloFeedback
   config : @tls.Server
   rand : (Int32) -> Bytes
   wall : Int64?

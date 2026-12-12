@@ -65,6 +65,8 @@ fn multi_ready() -> (Client, Endpoint[String], Session[String]) raise {
 ///|
 test "a path opened after the handshake is challenged on itself, and its first number is 0" {
   let (client, _, conn) = multi_ready()
+  conn.tick_lanes(1000L)
+  assert_true(conn.poll_lane(1000L) is None)
   // Each end said it would maintain one path beyond the handshake's.
   assert_eq(conn.paths().peer_max(), 1UL)
   assert_eq(client.paths().peer_max(), 1UL)

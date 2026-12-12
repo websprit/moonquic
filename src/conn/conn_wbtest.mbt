@@ -1198,3 +1198,36 @@ test "a flag parameter carries no value, and an integer one carries exactly a va
   let junk : Param = { kind: MaxAckDelay, value: b"\x40\x64\x00", }
   assert_eq(junk.as_int(), None)
 }
+
+///|
+test "sender: coalesced writes, whole parts and slices survive ACKs and retransmission" {
+  let s = Sender::new(10000UL, 10000UL, 1200L, 25000L, 1000L, 4UL)
+  let whole = Bytes::make(4, b'i')
+  for part in [b"ab", b"cdef", b"g", b"h", whole, b"mnopq"] {
+    s.queue_stream(2UL, part)
+  }
+  s.queue_fin(2UL)
+  let expected = [b"abcd", b"efgh", whole, b"mnop", b"q"]
+  for i, want in expected {
+    let (_, frames) = sender_poll(s, 0L)
+    guard frames is [Stream(id=2UL, offset~, fin~, data~)] else {
+      fail("expected one STREAM")
+    }
+    assert_eq(data, want)
+    assert_eq(offset, (i * 4).to_uint64())
+    assert_eq(fin, i == 4)
+    if i == 2 {
+      assert_true(physical_equal(data, whole))
+    }
+  }
+  // ACKing only the last packet queues the first two for retransmission.
+  s.on_ack(Ack(largest=4UL, delay=0UL, first_range=0UL, ranges=[]), 60000L)
+  for i in 0..<2 {
+    let (_, frames) = sender_poll(s, 61000L)
+    guard frames is [Stream(offset~, data~, ..)] else {
+      fail("expected a retransmission")
+    }
+    assert_eq(offset, (i * 4).to_uint64())
+    assert_eq(data, expected[i])
+  }
+}

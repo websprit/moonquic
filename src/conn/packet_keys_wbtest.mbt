@@ -58,3 +58,46 @@ test "an application-provided suite retains its own key factories" {
   assert_eq(masks, 2)
   assert_eq(ciphers, 2)
 }
+
+///|
+test "server packet protection follows 1-RTT direction and key updates only" {
+  let mut calls = 0
+  let mut masks = 0
+  let provider = (keys : @crypto.Keys) => {
+    calls += 1
+    let suite = keys.suite
+    Some({
+      ..suite,
+      tag: 0,
+      mask: (hp, sample) => {
+        masks += 1
+        (suite.mask)(hp, sample)
+      },
+    })
+  }
+  let session = Session::new(
+    "peer",
+    b"s",
+    b"c",
+    Config::default(),
+    0L,
+    app_cipher=provider,
+  )
+  let secret = Bytes::make(32, 1)
+  session.install_handshake_keys(secret, secret)
+  assert_eq(calls, 0)
+  session.install_app_keys(secret, secret)
+  assert_eq(calls, 2)
+  let tx = session.app_tx.unwrap()
+  let (_, rolled) = roll(secret, tx, @crypto.suite, app_cipher=provider)
+  assert_eq(calls, 3)
+  assert_eq(rolled.suite.tag, 16)
+  assert_false(tx.key == rolled.key)
+  assert_eq(rolled.mask(secret[:16]), tx.mask(secret[:16]))
+  assert_eq(masks, 2)
+  let fallback = prepare_app_keys(
+    @crypto.Keys::of(secret[:], suite=@crypto.chacha20),
+    app_cipher=_ => None,
+  )
+  assert_true(physical_equal(fallback.suite, @crypto.chacha20))
+}

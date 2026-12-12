@@ -252,9 +252,9 @@ pub fn[A] Endpoint::conn(Self[A], Bytes) -> Session[A]?
 pub fn[A] Endpoint::conn_ids(Self[A]) -> Array[Bytes]
 pub fn[A] Endpoint::count(Self[A]) -> Int32
 pub fn[A] Endpoint::new(Config, congestion? : Congestion) -> Self[A]
-pub fn[A] Endpoint::poll_out(Self[A], Int64) -> (Bytes, A)? raise
+pub fn[A] Endpoint::poll_out(Self[A], Int64, pair? : Bool) -> (Bytes, A)? raise
 pub fn[A : Eq] Endpoint::recv(Self[A], Bytes, A, Int64, wall? : Int64) -> Unit raise
-pub fn[A] Endpoint::server(Config, @tls.Server, rand~ : (Int32) -> Bytes, cid? : () -> Bytes, address? : (A) -> Bytes, congestion? : Congestion) -> Self[A]
+pub fn[A] Endpoint::server(Config, @tls.Server, rand~ : (Int32) -> Bytes, app_cipher? : (@crypto.Keys) -> @crypto.Suite?, cid? : () -> Bytes, address? : (A) -> Bytes, congestion? : Congestion) -> Self[A]
 pub fn[A] Endpoint::take_busy(Self[A]) -> Array[Session[A]]
 pub fn[A] Endpoint::tick(Self[A], Int64) -> Unit
 
@@ -470,6 +470,7 @@ pub fn Sender::queue_datagram(Self, Bytes) -> Bool
 pub fn Sender::queue_fin(Self, UInt64) -> Unit
 pub fn Sender::queue_stream(Self, UInt64, Bytes) -> Unit
 pub fn Sender::requeue_all(Self) -> Unit
+pub fn Sender::send_wakeup_at(Self, Int64) -> Int64?
 pub fn Sender::window(Self) -> Int64
 
 pub struct Server {

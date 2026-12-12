@@ -10,6 +10,7 @@ pub struct Endpoint[A] {
   cfg : Config
   /// Each connection starts a fresh controller of this kind.
   congestion : Congestion
+  priv app_cipher : ((@crypto.Keys) -> @crypto.Suite?)?
   priv tls : @tls.Server?
   priv rand : (Int32) -> Bytes
   priv issue : () -> Bytes
@@ -18,6 +19,7 @@ pub struct Endpoint[A] {
   // Cache only ids. The public connection table owns the sessions.
   priv mut poll_ids : Array[Bytes]
   priv mut poll_next : Int32
+  priv mut pair_cid : Bytes?
   priv busy : Array[Session[A]]
   priv reset_key : Bytes
   /// The key a Retry's address validation token is tagged with, and how this endpoint names a
@@ -42,12 +44,14 @@ pub fn[A] Endpoint::new(
     cfg,
     congestion,
     tls: None,
+    app_cipher: None,
     rand: n => Bytes::make(n, 0),
     issue: () => Bytes::make(cid_size, 0),
     aliases: Map([]),
     stateless: [],
     poll_ids: [],
     poll_next: 0,
+    pair_cid: None,
     busy: [],
     reset_key: Bytes::make(32, 0),
     token_key: Bytes::make(16, 0),
@@ -60,6 +64,11 @@ pub fn[A] Endpoint::new(
 /// protocols, and `rand` is the source of its handshake randomness.
 /// `congestion` defaults to NewReno and applies to every connection this server opens.
 ///
+/// `app_cipher` may supply equivalent AEAD and header protection implementations for
+/// a negotiated 1-RTT key. Called once per direction and key phase, including candidate
+/// key updates. Return None to keep the built-in implementation. No TLS or Initial keys
+/// are passed to this hook.
+///
 /// `cid` makes the connection ids this server issues, `cid_size` bytes each; by default they are
 /// drawn from `rand`. A server behind something that routes datagrams by connection id (several
 /// processes on one port, or a load balancer in the manner of QUIC-LB) puts its own number in
@@ -68,6 +77,7 @@ pub fn[A] Endpoint::server(
   cfg : Config,
   tls : @tls.Server,
   rand~ : (Int32) -> Bytes,
+  app_cipher? : (@crypto.Keys) -> @crypto.Suite?,
   cid? : () -> Bytes,
   address? : (A) -> Bytes,
   congestion~ : Congestion = NewReno,
@@ -77,6 +87,7 @@ pub fn[A] Endpoint::server(
     cfg,
     congestion,
     tls: Some(tls),
+    app_cipher,
     rand,
     issue: match cid {
       Some(f) => f
@@ -86,6 +97,7 @@ pub fn[A] Endpoint::server(
     stateless: [],
     poll_ids: [],
     poll_next: 0,
+    pair_cid: None,
     busy: [],
     reset_key: rand(32),
     token_key: rand(16),
@@ -147,6 +159,7 @@ fn[A] Endpoint::open(
         None => self.fresh_cid()
       }
       let pending : Pending = {
+        feedback: New,
         config,
         rand: self.rand,
         wall,
@@ -171,6 +184,7 @@ fn[A] Endpoint::open(
         original~,
         initial=h.dcid,
         pending?=deferred,
+        app_cipher?=self.app_cipher,
         version=h.version,
       )
       self.conns[cid] = c
@@ -329,7 +343,7 @@ pub fn[A : Eq] Endpoint::recv(
         None => return self.reset_unknown(datagram, from)
       }
   }
-  conn.on_datagram(datagram, from, (self.rand)(8), now)
+  conn.on_datagram(datagram, from, self.rand, now)
   self.supply_ids(conn)
   self.note(conn)
 }
@@ -422,13 +436,27 @@ fn[A] Endpoint::lookup_short(
 ///|
 /// The next datagram to put on the wire and the peer to send it to, or `None` when no
 /// connection has one ready. Give each connection one turn per round,
-/// including packets sent on additional paths.
+/// including packets sent on additional paths. A batching driver may request
+/// up to two adjacent 1-RTT packets per turn for established streams. Check
+/// the congestion window and pacing on both, never wait for a second packet.
 pub fn[A] Endpoint::poll_out(
   self : Endpoint[A],
   now : Int64,
+  pair~ : Bool = false,
 ) -> (Bytes, A)? raise {
   if self.stateless.length() > 0 {
     return Some(self.stateless.remove(0))
+  }
+  if self.pair_cid is Some(cid) {
+    self.pair_cid = None
+    if pair &&
+      self.conns.get(cid) is Some(conn) &&
+      conn.confirmed &&
+      conn.phase == Active &&
+      conn.probes.is_empty() &&
+      conn.next_datagram(now) is Some(datagram) {
+      return Some((datagram, conn.peer))
+    }
   }
   let mut remaining = self.conns.length()
   if self.poll_ids.length() != remaining {
@@ -458,7 +486,15 @@ pub fn[A] Endpoint::poll_out(
       None => ()
     }
     match conn.next_datagram(now) {
-      Some(datagram) => return Some((datagram, conn.peer))
+      Some(datagram) => {
+        if pair &&
+          conn.confirmed &&
+          conn.phase == Active &&
+          conn.sender.sched.has_pending() {
+          self.pair_cid = Some(cid)
+        }
+        return Some((datagram, conn.peer))
+      }
       None => ()
     }
   }
@@ -536,9 +572,11 @@ pub fn[A] Endpoint::tick(self : Endpoint[A], now : Int64) -> Unit {
           let _ = conn.sender.on_pto_timeout(now)
           conn.tick_lanes(now)
           conn.tick_path(now)
-          let pto = conn.sender.recovery.pto()
-          conn.initial_out.tick(now, pto)
-          conn.handshake_out.tick(now, pto)
+          if !conn.handshake_gone {
+            let pto = conn.crypto_pto()
+            conn.initial_out.tick(now, pto, remember=true)
+            conn.handshake_out.tick(now, pto, remember=true)
+          }
         }
       Closing | Draining => if now >= conn.close_at { expired.push(cid) }
     }

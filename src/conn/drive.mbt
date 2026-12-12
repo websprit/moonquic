@@ -12,14 +12,33 @@ priv struct Outbox {
   mut bytes : Bytes
   mut next : Int32
   lost : Array[(Int32, Int32)]
-  flight : Map[Int64, (Int32, Int32)]
+  flight : Map[Int64, ((Int32, Int32), Int64)]
+  // A replacement and its original settle the same CRYPTO bytes. Keep a
+  // bounded history even across a timeout, without adding a second timer.
+  copies : Array[(Int64, (Int32, Int32), Int64)]
+  mut probe_for : Int64
+  mut probes : Int32
+  mut last_probe : Int64
+  mut last_sent : Int64
   mut deadline : Int64
   mut backoff : Int32
 }
 
 ///|
 fn Outbox::new() -> Outbox {
-  { bytes: b"", next: 0, lost: [], flight: Map([]), deadline: 0L, backoff: 0, }
+  {
+    bytes: b"",
+    next: 0,
+    lost: [],
+    flight: Map([]),
+    copies: [],
+    probe_for: -1L,
+    probes: 0,
+    last_probe: 0L,
+    last_sent: 0L,
+    deadline: 0L,
+    backoff: 0,
+  }
 }
 
 ///|
@@ -50,31 +69,212 @@ fn Outbox::take(self : Outbox, room : Int32) -> (Int32, Int32)? {
 }
 
 ///|
-/// The ranges a packet at this level acknowledges no longer need resending.
-fn Outbox::on_ack(self : Outbox, frame : @frame.Frame) -> Unit raise {
+fn Outbox::remember(
+  self : Outbox,
+  pn : Int64,
+  run : (Int32, Int32),
+  sent : Int64,
+) -> Unit {
+  if self.copies.length() == 16 {
+    self.copies.remove(0) |> ignore
+  }
+  self.copies.push((pn, run, sent))
+}
+
+///|
+/// A late ACK can race both the PTO and polling the replacement. Retire
+/// only ranges fully covered by the ACK, including a split replacement.
+fn Outbox::on_ack(
+  self : Outbox,
+  frame : @frame.Frame,
+  largest : UInt64,
+) -> Int64? raise {
   let acked = frame.acked()
-  for pn in self.flight.keys().collect() {
+  let covered = fn(pn : Int64) {
     let number = pn.reinterpret_as_uint64()
-    if acked.iter().any(r => number >= r.0 && number <= r.1) {
-      self.flight.remove(pn)
+    acked.any(r => number >= r.0 && number <= r.1)
+  }
+  let mut sample = None
+  let settled : Array[(Int32, Int32)] = []
+  for pn, (run, sent) in self.flight {
+    if covered(pn) {
+      settled.push(run)
+      if largest == pn.reinterpret_as_uint64() {
+        sample = Some(sent)
+      }
     }
   }
-  if self.flight.length() == 0 {
-    self.backoff = 0
+  for copy in self.copies {
+    let (pn, run, sent) = copy
+    if covered(pn) {
+      settled.push(run)
+      if largest == pn.reinterpret_as_uint64() {
+        sample = Some(sent)
+      }
+    }
   }
+  guard !settled.is_empty() else { return None }
+  let pending = fn(run : (Int32, Int32)) {
+    !settled.any(r => r.0 <= run.0 && r.0 + r.1 >= run.0 + run.1)
+  }
+  self.flight.retain((_, item) => pending(item.0))
+  self.lost.retain(pending)
+  // A single PTO range can split across smaller packets. Once its last
+  // part settles, a late ACK of the old whole is no longer fresh feedback.
+  self.copies.retain(copy => {
+    let (at, n) = copy.1
+    let overlaps = fn(run : (Int32, Int32)) {
+      run.0 < at + n && at < run.0 + run.1
+    }
+    self.lost.any(overlaps) ||
+    self.flight.values().any(item => overlaps(item.0))
+  })
+  if self.flight.is_empty() && self.lost.is_empty() {
+    self.backoff = 0
+    self.copies.clear()
+  }
+  sample
 }
 
 ///|
 /// A probe timeout for this level (RFC 9002 §6.2.4): everything in flight goes out again, and the
 /// timer doubles.
-fn Outbox::tick(self : Outbox, now : Int64, pto : Int64) -> Unit {
+fn Outbox::tick(
+  self : Outbox,
+  now : Int64,
+  pto : Int64,
+  remember~ : Bool = false,
+) -> Unit {
   guard self.flight.length() > 0 && now >= self.deadline else { return }
-  for run in self.flight.values() {
+  for pn, (run, sent) in self.flight {
+    if remember {
+      self.remember(pn, run, sent)
+    }
     self.lost.push(run)
   }
   self.flight.clear()
   self.backoff = self.backoff + 1
   self.deadline = now + (pto << self.backoff)
+}
+
+///|
+/// The server can measure the handshake before any application packet
+/// is acknowledged. Initial and Handshake ACKs have no delay allowance.
+fn[A] Session::crypto_pto(self : Session[A]) -> Int64 {
+  if !self.crypto_rtt.sampled() {
+    return self.sender.recovery.pto()
+  }
+  self.crypto_rtt.pto(
+    policy=@recovery.Policy::new(granularity=self.cfg.granularity, ack_delay=0L),
+  )
+}
+
+///|
+/// Re-arm both outstanding flights on the same path. Only the largest
+/// newly acknowledged CRYPTO packet can supply an RTT sample. A duplicate
+/// ACK cannot defer recovery or count an original and its probe twice.
+fn[A] Session::on_crypto_ack(
+  self : Session[A],
+  level : Level,
+  frame : @frame.Frame,
+  largest : UInt64,
+  now : Int64,
+) -> Unit raise {
+  let box = self.outbox(level)
+  let retried = box.backoff > 0
+  guard box.on_ack(frame, largest) is Some(sent) && now > sent else { return }
+  self.crypto_rtt.sample(now - sent, ack_delay=0L)
+  // The first 1-RTT SETTINGS may be the only application data in flight.
+  // Seed its timer from a Handshake-key ACK, never an Initial ACK. Keep
+  // any estimate the application sender has already learned on its own.
+  let app_rtt = self.sender.recovery.rtt()
+  // An old Handshake packet may have waited at the client for the
+  // retransmitted ServerHello to unlock it. Keep that sample in CRYPTO
+  // recovery, but do not seed the first application PTO from it.
+  let older_copy = retried && sent < box.last_sent
+  if level == Handshake && self.validated && !older_copy && !app_rtt.sampled() {
+    app_rtt.sample(now - sent, ack_delay=0L)
+  }
+  let pto = self.crypto_pto()
+  for pending in [self.initial_out, self.handshake_out] {
+    if !pending.flight.is_empty() {
+      pending.backoff = 0
+      pending.deadline = pending.last_sent + pto
+    }
+  }
+}
+
+///|
+/// A client that has no more CRYPTO to retransmit can only send a
+/// PING. A bare ACK keeps its PTO running without supplying the missing
+/// keys. Use that ACK packet for a bounded copy of the oldest outstanding
+/// range in the same space. Never postpone the normal PTO.
+fn[A] Session::request_crypto_probe(
+  self : Session[A],
+  level : Level,
+  space : @packet.Space,
+  frames : Array[@frame.Frame],
+  now : Int64,
+) -> Unit {
+  let box = self.outbox(level)
+  guard self.phase == Active &&
+    !self.confirmed &&
+    !box.flight.is_empty() &&
+    box.lost.is_empty() &&
+    box.probes < 6 &&
+    now < box.deadline &&
+    self.out.is_empty() &&
+    self.can_send(self.cfg.max_datagram.to_int()) &&
+    space.ack_pending() else {
+    return
+  }
+  let ping = frames.contains(Ping) && !frames.any(f => f is Crypto(..))
+  let pto = self.crypto_pto()
+  let gap = if ping { pto / 8L } else { pto / 16L }
+  if now - box.last_sent < gap || (box.probes > 0 && now - box.last_probe < gap) {
+    return
+  }
+  if !ping {
+    // After losing a ServerHello the client can still be repeating its
+    // ClientHello. Permit one matching prompt per flight through the
+    // first two PTOs. An early copy never advances last_sent.
+    guard level == Initial &&
+      !self.crypto_rtt.sampled() &&
+      box.backoff <= 2 &&
+      (box.probes == 0 || box.last_probe < box.last_sent) else {
+      return
+    }
+    let hello = self.first_flight.to_bytes()
+    guard frames.any(f => {
+      guard f is Crypto(offset~, data~) &&
+        data.length() > 0 &&
+        offset < hello.length().to_uint64() else {
+        return false
+      }
+      let start = offset.to_int()
+      data.length() <= hello.length() - start &&
+      hello[start:start + data.length()] == data[:]
+    }) else {
+      return
+    }
+  }
+  // Let poll_out choose the bytes. An ACK, Finished, or a regular PTO
+  // can arrive before the driver drains the next batch.
+  box.probe_for = space.largest_received()
+}
+
+///|
+fn Outbox::probe_range(self : Outbox, room : Int32) -> (Int32, Int32)? {
+  let mut first = self.bytes.length()
+  let mut chosen = None
+  for ((at, n), _) in self.flight.values() {
+    if at < first &&
+      1 + @quic.size(at.to_uint64()) + @quic.size(n.to_uint64()) + n <= room {
+      chosen = Some((at, n))
+      first = at
+    }
+  }
+  chosen
 }
 
 ///|
@@ -84,6 +284,9 @@ fn Outbox::rewind(self : Outbox) -> Unit {
   self.next = 0
   self.lost.clear()
   self.flight.clear()
+  self.copies.clear()
+  self.probe_for = -1L
+  self.probes = 0
   self.backoff = 0
 }
 
@@ -93,6 +296,9 @@ fn Outbox::clear(self : Outbox) -> Unit {
   self.next = 0
   self.lost.clear()
   self.flight.clear()
+  self.copies.clear()
+  self.probe_for = -1L
+  self.probes = 0
 }
 
 ///|
@@ -271,7 +477,6 @@ fn[A] Session::drain_steps(
   if tls.is_connected() && !self.confirmed {
     self.confirmed = true
     self.handshake_gone = true
-    self.handshake_out.clear()
     self.sender.queue_control(HandshakeDone)
     self.events.push(Connected)
   }
@@ -431,9 +636,52 @@ fn[A] Session::overhead(self : Session[A], level : Level) -> Int32 {
 }
 
 ///|
+/// A fragment ACK might have been lost along with the missing fragment.
+/// Delay by a quarter PTO so the ACK for this Initial does not inflate
+/// the peer’s first RTT sample by an entire PTO. Check once, carrying
+/// fresh ACK ranges. No timer is rearmed and no CRYPTO is outstanding.
+fn[A] Session::hello_feedback(
+  self : Session[A],
+  p : Pending,
+  space : @packet.Space,
+  frames : Array[@frame.Frame],
+  now : Int64,
+) -> Unit {
+  match p.feedback {
+    Acknowledge if !frames.is_empty() =>
+      p.feedback = if self.can_send(self.cfg.max_datagram.to_int()) {
+        Wait(now + self.crypto_pto() / 4L)
+      } else {
+        Done
+      }
+    Wait(due) if now >= due => {
+      p.feedback = Done
+      guard frames.is_empty() &&
+        self.can_send(self.cfg.max_datagram.to_int()) &&
+        self.core.conn.crypto_stream(Initial).buffered() > 0UL &&
+        !self.initial_gone &&
+        !self.confirmed &&
+        space.received.ack(
+          ((now - self.last_rx) >> 3).reinterpret_as_uint64(),
+          max_bytes=48,
+        )
+        is Some(ack) else {
+        return
+      }
+      frames.push(ack)
+      frames.push(Ping)
+    }
+    _ => ()
+  }
+}
+
+///|
 /// Build a datagram for a connection with a TLS server: the handshake levels' ACKs and CRYPTO in
 /// one coalesced datagram, or a 1-RTT packet alone (RFC 9000 §12.2).
 fn[A] Session::assemble(self : Session[A], now : Int64) -> Unit raise {
+  if self.initial_gone && self.handshake_gone {
+    return self.next_app_packet(now)
+  }
   let limit = self.cfg.max_datagram.to_int()
   let planned : Array[(Level, Bytes, Int64)] = []
   let mut used = 0
@@ -451,9 +699,22 @@ fn[A] Session::assemble(self : Session[A], now : Int64) -> Unit raise {
       frames.push(ack)
       room = room - @frame.encode(ack).length()
     }
+    if level == Initial && self.pending is Some(p) {
+      self.hello_feedback(p, space, frames, now)
+    }
     let outbox = self.outbox(level)
+    let requested = outbox.probe_for >= 0L &&
+      outbox.probe_for == space.largest_received() &&
+      !frames.is_empty() &&
+      now < outbox.deadline &&
+      self.can_send(limit)
+    outbox.probe_for = -1L
     // One byte of type, four of offset, two of length.
-    let run = outbox.take(room - 7)
+    let mut run = outbox.take(room - 7)
+    let probing = requested && run is None
+    if probing {
+      run = outbox.probe_range(room)
+    }
     if run is Some((at, size)) {
       let data = outbox.bytes[at:at + size].to_owned()
       frames.push(Crypto(offset=at.to_uint64(), data~))
@@ -461,8 +722,15 @@ fn[A] Session::assemble(self : Session[A], now : Int64) -> Unit raise {
     guard frames.length() > 0 else { continue }
     let pn = self.core.conn.next_packet_number(level)
     if run is Some(sent) {
-      outbox.flight[pn] = sent
-      outbox.deadline = now + (self.sender.recovery.pto() << outbox.backoff)
+      if probing {
+        outbox.remember(pn, sent, now)
+        outbox.probes += 1
+        outbox.last_probe = now
+      } else {
+        outbox.flight[pn] = (sent, now)
+        outbox.last_sent = now
+        outbox.deadline = now + (self.crypto_pto() << outbox.backoff)
+      }
     }
     let payload = @packet.payload(frames)
     // An Initial datagram is padded to the 1200-byte floor even when it carries only an
@@ -482,8 +750,16 @@ fn[A] Session::assemble(self : Session[A], now : Int64) -> Unit raise {
     let (level, payload, pn) = packet
     let build = (body : Bytes) => self.seal(level, body, pn)
     if i == planned.length() - 1 && floor {
+      // A small tail or bare ACK can fit a one-byte Length. At the
+      // minimum MTU, measure it with the final two-byte Length or the
+      // padded packet can exceed the datagram limit by one.
+      let body = if limit == min_datagram {
+        @packet.pad(payload, 64)
+      } else {
+        payload
+      }
       datagram.write_bytesview(
-        pad(payload, build, min_datagram - datagram.length()),
+        pad(body, build, min_datagram - datagram.length()),
       )
     } else {
       datagram.write_bytesview(build(payload))
@@ -493,14 +769,68 @@ fn[A] Session::assemble(self : Session[A], now : Int64) -> Unit raise {
 }
 
 ///|
+/// After a gap in the peer's packet numbers, even a subsequent ACK-only
+/// packet can expose a lost STREAM to its sender (RFC 9000 §13.2.1).
+/// Report a new high only alongside existing data, never as a packet of
+/// its own. Leave control packets and the sender's recovery state alone.
+fn[A] Session::feedback_ack(
+  self : Session[A],
+  space : @packet.Space,
+  frames : Array[@frame.Frame],
+  now : Int64,
+) -> @frame.Frame? {
+  let at = self.ack_only_at
+  guard at >= 0L && now >= at && now - at <= self.cfg.max_ack_delay else {
+    self.ack_only_at = -1L
+    return None
+  }
+  let runs = space.received.runs
+  guard runs.length() > 1 else { return None }
+  // A clean path needs no extra feedback. Stop after 32 contiguous
+  // packets, even when an old gap persists in the duplicate history.
+  let (start, largest) = runs[runs.length() - 1]
+  guard largest - start < 32UL else { return None }
+  let body = match frames {
+    [Stream(id~, offset~, data~, ..)] => {
+      let n = data.length()
+      1 + @quic.size(id) + @quic.size(offset) + @quic.size(n.to_uint64()) + n
+    }
+    [Datagram(data~)] => {
+      let n = data.length()
+      1 + @quic.size(n.to_uint64()) + n
+    }
+    _ => return None
+  }
+  let room = self.cfg.max_datagram.to_int() - self.overhead(Application) - body
+  self.ack_only_at = -1L
+  // We advertise the default ACK delay exponent (3). Keep the same
+  // range budget as an ordinary ACK and respect the packet's true size.
+  guard room > 0 else { return None }
+  space.received.ack(
+    ((now - at) >> 3).reinterpret_as_uint64(),
+    max_bytes=room.min(48),
+  )
+}
+
+///|
 /// A 1-RTT packet: whatever the send loop has ready, with the ACK owed.
 fn[A] Session::next_app_packet(self : Session[A], now : Int64) -> Unit raise {
   guard self.app_tx is Some(_) else { return }
   let space = self.core.conn.space(Level::Application)
-  let ack = if space.ack_pending() { space.build_ack(0UL) } else { None }
+  let ack = if space.ack_pending() {
+    self.ack_only_at = -1L
+    space.build_ack(0UL)
+  } else {
+    None
+  }
   match self.sender.poll_send(now) {
     Some((pn, frames)) => {
       space.advance_past(pn)
+      let ack = if ack is None && self.ack_only_at >= 0L {
+        self.feedback_ack(space, frames, now)
+      } else {
+        ack
+      }
       match ack {
         Some(a) if @frame.encode(a).length() <= control_room =>
           self.emit(Level::Application, [a, ..frames], pn)
@@ -522,10 +852,11 @@ fn roll(
   secret : Bytes,
   keys : @crypto.Keys,
   suite : @crypto.Suite,
+  app_cipher? : (@crypto.Keys) -> @crypto.Suite?,
   version~ : @crypto.Version = @crypto.version,
 ) -> (Bytes, @crypto.Keys) {
   let (next, rolled) = @crypto.next(secret[:], suite~, version~)
-  (next, prepare_app_keys({ ..rolled, hp: keys.hp, }))
+  (next, prepare_app_keys({ ..rolled, hp: keys.hp, }, app_cipher?))
 }
 
 ///|
@@ -546,6 +877,7 @@ fn[A] Session::open_app(
     self.app_rx_secret,
     keys,
     self.suite,
+    app_cipher?=self.app_cipher,
     version=self.constants,
   )
   let moved = recv_short(packet, n, next, largest~, path~)
@@ -554,6 +886,7 @@ fn[A] Session::open_app(
     self.app_tx_secret,
     tx,
     self.suite,
+    app_cipher?=self.app_cipher,
     version=self.constants,
   )
   self.app_rx = Some(next)

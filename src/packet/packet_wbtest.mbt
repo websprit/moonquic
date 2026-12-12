@@ -625,3 +625,16 @@ test "a Retry under version 2 reads as a Retry, which is version 1's Initial cod
   assert_eq(got.packet_type, Kind::Retry)
   assert_eq(token, qv_hexb("746f6b656e"))
 }
+
+///|
+test "short headers use the supplied packet number view and its actual width" {
+  let h : Short = { spin: true, key_phase: true, pn_length: 1, dcid: b"peer", }
+  for width in 1..<5 {
+    let pn = number(0x12345678L, None, size=width)
+    let extended = b"ahead" + pn + b"after"
+    assert_eq(
+      h.header(extended[5:5 + width]),
+      encode_short({ ..h, pn_length: width, }) + pn,
+    )
+  }
+}

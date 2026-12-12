@@ -438,3 +438,32 @@ test "the named constructor and the record update agree" {
   assert_eq(Policy::new(datagram=1500L).datagram, 1500L)
   assert_eq(NewReno::new(policy=Policy::new(datagram=1500L)).minimum(), 3000L)
 }
+
+///|
+test "range compaction keeps holes and untouched suffix across reordered ACKs" {
+  let f = Flight::new()
+  for pn = 0L; pn < 10L; pn = pn + 1L {
+    f.on_sent(pn, at=pn * 1000L, size=pn + 1L)
+  }
+  assert_eq(f.on_ack([(4L, 5L), (1L, 2L), (2L, 4L)]), 20L)
+  assert_eq(f.outstanding(), [0L, 6L, 7L, 8L, 9L])
+  assert_eq(f.on_ack([(0L, 0L)]), 1L)
+  assert_eq(f.largest_acked(), 5L)
+  assert_eq(f.on_ack([(8L, 8L)]), 9L)
+  assert_eq(f.lost(8000L, packets=2L, time=never).map(p => p.pn), [6L])
+  assert_eq(f.lost(10000L, packets=3L, time=2000L).map(p => p.pn), [7L])
+  assert_eq(f.outstanding(), [9L])
+  assert_eq(f.time_of(9L), Some(9000L))
+}
+
+///|
+test "out-of-order Flight input still checks packets beyond the first larger number" {
+  let f = Flight::new()
+  for pn in [9L, 0L, 7L, 2L, 5L] {
+    f.on_sent(pn, at=pn * 1000L, size=pn + 1L)
+  }
+  assert_eq(f.time_of(2L), Some(2000L))
+  assert_eq(f.on_ack([(2L, 2L), (5L, 5L)]), 9L)
+  assert_eq(f.lost(6000L, packets=3L, time=never).map(p => p.pn), [0L])
+  assert_eq(f.outstanding(), [9L, 7L])
+}

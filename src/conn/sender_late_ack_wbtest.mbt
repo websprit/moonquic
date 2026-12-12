@@ -192,3 +192,54 @@ test "a late ACK frees all receipts for the same repeatedly lost stream range" {
   assert_eq(s.buffered(2UL), 0UL)
   assert_true(s.late.is_empty())
 }
+
+///|
+test "a sparse ACK settles only present receipts and leaves newer packets in flight" {
+  let s = Sender::new(10000UL, 10000UL, 1200L, 25000L, 1000L, 4UL)
+  s.queue_stream(2UL, Bytes::make(24, 1))
+  let _ = s.poll_send(0L).unwrap()
+  s.advance_past(1_000_000_000L)
+  for _ in 0..<5 {
+    let _ = s.poll_send(0L).unwrap()
+  }
+  let ack : @frame.Frame = Ack(
+    largest=1_000_000_003UL,
+    delay=0UL,
+    first_range=0UL,
+    ranges=[(0UL, 1_000_000_001UL)],
+  )
+  s.on_ack(ack, 60000L)
+  assert_eq(s.outstanding(), [1_000_000_002L, 1_000_000_004L, 1_000_000_005L])
+  assert_eq(s.in_packet.keys().collect(), s.outstanding())
+  assert_eq(s.buffered(2UL), 12UL)
+  s.on_ack(ack, 60001L)
+  assert_eq(s.buffered(2UL), 12UL)
+  s.on_ack(
+    Ack(largest=1_000_000_002UL, delay=0UL, first_range=0UL, ranges=[]),
+    60002L,
+  )
+  assert_eq(s.buffered(2UL), 8UL)
+  assert_eq(s.in_packet.keys().collect(), s.outstanding())
+  assert_eq(s.outstanding(), [1_000_000_004L, 1_000_000_005L])
+}
+
+///|
+test "a malformed trailing ACK range leaves all receipts untouched" {
+  let s = Sender::new(10000UL, 10000UL, 1200L, 25000L, 1000L, 4UL)
+  s.queue_stream(2UL, b"abcdefgh")
+  let _ = s.poll_send(0L).unwrap()
+  let _ = s.poll_send(0L).unwrap()
+  let ok = try {
+    s.on_ack(
+      Ack(largest=1UL, delay=0UL, first_range=1UL, ranges=[(0UL, 0UL)]),
+      60000L,
+    )
+    true
+  } catch {
+    _ => false
+  }
+  assert_false(ok)
+  assert_eq(s.in_packet.keys().collect(), [0L, 1L])
+  assert_eq(s.outstanding(), [0L, 1L])
+  assert_eq(s.buffered(2UL), 8UL)
+}

@@ -6,8 +6,16 @@
 /// counter and verifies a separate tag for every packet. Never wrap a
 /// caller-provided suite. Key update replaces the payload key while
 /// retaining the header key, so bind only after the final HP is known.
-fn prepare_app_keys(keys : @crypto.Keys) -> @crypto.Keys {
+fn prepare_app_keys(
+  keys : @crypto.Keys,
+  app_cipher? : (@crypto.Keys) -> @crypto.Suite?,
+) -> @crypto.Keys {
   let suite = keys.suite
+  // Preserve the negotiated parameters and key material. Only the two
+  // packet-protection functions are replaceable.
+  if app_cipher is Some(provider) && provider(keys) is Some(impls) {
+    return { ..keys, suite: { ..suite, aead: impls.aead, mask: impls.mask, }, }
+  }
   guard physical_equal(suite, @crypto.suite) ||
     physical_equal(suite, @crypto.aes256) else {
     return keys

@@ -54,3 +54,66 @@ test "overlapping control packets do not exhaust startup while subscribers conne
   assert_eq(cc.mode(), Startup)
   assert_eq(cc.window(), 12_000L)
 }
+
+///|
+test "steady recovery replaces lost pacing capacity for one delivered round only" {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=60_000L, now=0L)
+  cc.mode = ProbeBw
+  cc.cycle = 2
+  cc.btl_bw = 1.0
+  cc.on_sent(115_000L)
+  cc.on_lost(12_000L)
+  cc.on_ack_at(60_000L, now=60_000L)
+  assert_eq(cc.bandwidth(), 1.0)
+  assert_eq(cc.pacing_rate(), Some(1.125))
+  assert_eq(cc.window(), 123_600L)
+  cc.on_rtt(sample=100_000L, now=61_000L)
+  assert_eq(cc.pacing_rate(), Some(1.0))
+  cc.on_rtt(sample=60_000L, now=62_000L)
+  cc.on_sent(60_000L)
+  cc.on_ack_at(60_000L, now=120_000L)
+  assert_eq(cc.pacing_rate(), Some(1.0))
+}
+
+///|
+test "recovery pacing stops on clean delivery, a stale sample or a path reset" {
+  for scenario in 0..<5 {
+    let cc = Bbr::new()
+    cc.on_rtt(sample=60_000L, now=0L)
+    cc.mode = ProbeBw
+    cc.cycle = 2
+    cc.btl_bw = 1.0
+    cc.on_sent(110_000L)
+    cc.on_lost(3000L)
+    cc.on_ack_at(60_000L, now=60_000L)
+    assert_eq(cc.pacing_rate(), Some(1.05))
+    match scenario {
+      0 => {
+        cc.on_sent(60_000L)
+        cc.on_ack_at(60_000L, now=120_000L)
+        assert_eq(cc.pacing_rate(), Some(1.0))
+      }
+      1 => {
+        cc.on_sent(60_000L)
+        cc.on_lost(3000L)
+        cc.on_ack_at(60_000L, now=300_000L)
+        assert_eq(cc.pacing_rate(), Some(1.0))
+      }
+      2 => {
+        cc.on_new_path()
+        assert_eq(cc.pacing_rate(), None)
+      }
+      3 => {
+        cc.on_persistent()
+        assert_eq(cc.pacing_rate(), None)
+      }
+      _ => {
+        cc.on_sent(60_000L)
+        cc.on_lost(35_000L)
+        cc.on_ack_at(60_000L, now=120_000L)
+        assert_eq(cc.pacing_rate(), Some(1.0))
+      }
+    }
+  }
+}

@@ -87,6 +87,8 @@ pub struct Bbr {
   mut cycle : Int32
   mut cycle_at : Int64
   priv mut probe_loss : Bool
+  priv mut lost_bytes : Int64
+  priv mut recovery_rate : Double
   priv mut resumed : Bool
   mut probe_rtt_at : Int64
   /// Whether a round-trip sample arrived during the probe-RTT stay, which is what lets it end.
@@ -124,6 +126,8 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     cycle: 0,
     cycle_at: 0,
     probe_loss: false,
+    lost_bytes: 0L,
+    recovery_rate: 0.0,
     resumed: false,
     probe_rtt_at: 0,
     probe_rtt_done: false,
@@ -235,6 +239,9 @@ pub impl Control for Bbr with fn on_ack(self, size) {
 
 ///|
 pub impl Control for Bbr with fn on_lost(self, size) {
+  if self.mode == ProbeBw && size > 0L {
+    self.lost_bytes += size
+  }
   self.in_flight = if self.in_flight > size {
     self.in_flight - size
   } else {
@@ -263,6 +270,8 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.full_bw_count = 0
   self.mode = ProbeRtt
   self.probe_loss = false
+  self.lost_bytes = 0L
+  self.recovery_rate = 0.0
   self.resumed = false
   self.sample_at = -1L
   self.probe_rtt_done = false
@@ -315,6 +324,23 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
   if !restarting && elapsed >= self.min_rtt && elapsed > 0L {
     let bytes = self.delivered - self.sample_delivered
     let rate = bytes.to_double() / elapsed.to_double()
+    // Retries spend the same tokens as fresh data. Replace at most an
+    // eighth of the delivered rate for one busy round. A stale interval,
+    // severe loss or falling delivery must not justify faster sends.
+    self.recovery_rate = 0.0
+    if self.mode == ProbeBw &&
+      elapsed <= 2L * self.min_rtt &&
+      self.lost_bytes > 0L &&
+      self.lost_bytes <= bytes / 2L &&
+      rate >= 0.75 * self.btl_bw {
+      let lost_rate = self.lost_bytes.to_double() / elapsed.to_double()
+      self.recovery_rate = if lost_rate < rate / 8.0 {
+        lost_rate
+      } else {
+        rate / 8.0
+      }
+    }
+    self.lost_bytes = 0L
     if rate > self.btl_bw {
       self.btl_bw = rate
     }
@@ -423,6 +449,9 @@ pub impl Control for Bbr with fn on_rtt(self, sample~, now~) {
   if sample <= 0L {
     return
   }
+  if sample > self.min_rtt + self.min_rtt / 2L {
+    self.recovery_rate = 0.0
+  }
   if self.sample_at < 0L {
     self.start_sampling(now)
   }
@@ -449,12 +478,19 @@ pub impl Control for Bbr with fn pacing_rate(self) {
   if self.btl_bw <= 0.0 {
     None
   } else {
-    let rate = self.btl_bw * self.gain()
+    let gain = self.gain()
+    let rate = self.btl_bw * gain
     if self.mode == Startup && self.min_rtt > 0L {
       let initial = bbr_initial_window(self.policy).to_double() /
         self.min_rtt.to_double()
       let floor = initial * startup_gain
       Some(if rate > floor { rate } else { floor })
+    } else if self.mode == ProbeBw &&
+      gain == 1.0 &&
+      self.recovery_rate > 0.0 &&
+      self.in_flight > 0L &&
+      self.in_flight <= self.bdp() * 3L / 2L {
+      Some(rate + self.recovery_rate)
     } else {
       Some(rate)
     }
@@ -496,6 +532,8 @@ pub impl Control for Bbr with fn on_new_path(self) {
   self.full_bw_count = fresh.full_bw_count
   self.cycle = fresh.cycle
   self.cycle_at = fresh.cycle_at
+  self.lost_bytes = 0L
+  self.recovery_rate = 0.0
   self.probe_loss = false
   self.resumed = false
   self.probe_rtt_at = fresh.probe_rtt_at

@@ -385,13 +385,7 @@ fn[A] Session::lane(self : Session[A], path : UInt64) -> Lane[A] {
         path,
         self.peer,
         self.core.conn.space_on(path, Level::Application),
-        @recovery.State::new(
-          policy=@recovery.Policy::new(
-            datagram=self.cfg.max_datagram,
-            ack_delay=self.cfg.max_ack_delay,
-            granularity=self.cfg.granularity,
-          ),
-        ),
+        self.sender.new_path_recovery(),
         self.cfg.max_datagram,
       )
       self.lanes[path] = lane

@@ -15,6 +15,28 @@
 let control_room : Int32 = 64
 
 ///|
+/// The congestion algorithm for an outgoing connection. Each path gets its own
+/// controller under the same recovery policy.
+#derive(Eq, Debug)
+pub(all) enum Congestion {
+  /// RFC 9002's loss-based controller, the default.
+  NewReno
+  /// Estimate capacity from delivery rate and round-trip time.
+  Bbr
+}
+
+///|
+fn Congestion::recovery(
+  self : Congestion,
+  policy : @recovery.Policy,
+) -> @recovery.State {
+  match self {
+    NewReno => @recovery.State::new(policy~)
+    Bbr => @recovery.State::new(policy~, control=@recovery.Bbr::new(policy~))
+  }
+}
+
+///|
 /// A run of a stream's bytes, kept until all of it is acknowledged. `live` counts what is not.
 priv struct Part {
   offset : UInt64
@@ -62,6 +84,7 @@ priv struct Carried {
 /// A connection's send state for one packet-number space.
 pub struct Sender {
   sched : @stream.Scheduler
+  congestion : Congestion
   recovery : @recovery.State
   priv held : Map[UInt64, Held]
   priv control : Array[Reliable[@frame.Frame]]
@@ -92,19 +115,20 @@ pub fn Sender::new(
   max_ack_delay : Int64,
   granularity : Int64,
   max_frame : UInt64,
+  congestion~ : Congestion = NewReno,
 ) -> Sender {
+  let policy = @recovery.Policy::new(
+    datagram=max_datagram_size,
+    ack_delay=max_ack_delay,
+    granularity~,
+  )
   {
     sched: @stream.Scheduler::new(
       @stream.Budget::new(initial_max_data, initial_max_stream_data),
       frame=max_frame,
     ),
-    recovery: @recovery.State::new(
-      policy=@recovery.Policy::new(
-        datagram=max_datagram_size,
-        ack_delay=max_ack_delay,
-        granularity~,
-      ),
-    ),
+    congestion,
+    recovery: congestion.recovery(policy),
     held: Map([]),
     control: [],
     in_packet: Map([]),
@@ -117,6 +141,13 @@ pub fn Sender::new(
     probes: 0,
     pacer: @recovery.Pacer::new(burst_bytes=burst_of(max_datagram_size)),
   }
+}
+
+///|
+/// A further path inherits the algorithm and policy, and starts with its own
+/// congestion window, RTT estimate and outstanding packets.
+fn Sender::new_path_recovery(self : Sender) -> @recovery.State {
+  self.congestion.recovery(self.recovery.policy)
 }
 
 ///|

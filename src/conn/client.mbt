@@ -193,6 +193,7 @@ pub struct Client {
 /// A client for `server_name`, with `config` holding its roots and ALPN protocols. `dcid` is
 /// the connection id the Initial keys derive from (RFC 9001 §5.2) and `scid` the one this
 /// client calls itself; both are the caller's, so a test can make them reproducible.
+/// `congestion` selects the sender's controller for each path and defaults to NewReno.
 pub fn Client::new(
   config : @tls.Client,
   server_name : String,
@@ -203,6 +204,7 @@ pub fn Client::new(
   wall : Int64,
   cfg~ : Config = Config::default(),
   resumption? : Remembered,
+  congestion~ : Congestion = NewReno,
 ) -> Client raise {
   let version = match cfg.versions {
     [first, ..] => first
@@ -239,6 +241,7 @@ pub fn Client::new(
     cfg.max_ack_delay,
     cfg.granularity,
     cfg.max_frame,
+    congestion~,
   )
   sender.sched.on_params(data=early_data, bidi=early_bidi, uni=early_uni)
   sender.on_peer_datagram(early_datagram)
@@ -1661,13 +1664,7 @@ fn Client::lane(self : Client, path : UInt64) -> Lane[Unit] {
         path,
         (),
         self.core.space_on(path, Level::Application),
-        @recovery.State::new(
-          policy=@recovery.Policy::new(
-            datagram=self.cfg.max_datagram,
-            ack_delay=self.cfg.max_ack_delay,
-            granularity=self.cfg.granularity,
-          ),
-        ),
+        self.sender.new_path_recovery(),
         self.cfg.max_datagram,
       )
       self.lanes[path] = lane

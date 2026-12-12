@@ -150,7 +150,7 @@ pub fn Client::finished(Self, UInt64) -> Bool
 pub fn Client::install_zero_rtt(Self, @crypto.Keys) -> Unit
 pub fn Client::is_connected(Self) -> Bool
 pub fn Client::negotiated_version(Self) -> UInt32
-pub fn Client::new(@tls.Client, String, Bytes, (Int32) -> Bytes, Bytes, Bytes, Int64, cfg? : Config, resumption? : Remembered) -> Self raise
+pub fn Client::new(@tls.Client, String, Bytes, (Int32) -> Bytes, Bytes, Bytes, Int64, cfg? : Config, resumption? : Remembered, congestion? : Congestion) -> Self raise
 pub fn Client::next_cid(Self) -> Bool
 pub fn Client::open_stream(Self, UInt64) -> Bool
 pub fn Client::open_uni(Self) -> UInt64
@@ -182,7 +182,7 @@ pub struct ClientEndpoint {
   rand : (Int32) -> Bytes
 }
 pub fn ClientEndpoint::client(Self, Bytes) -> Client?
-pub fn ClientEndpoint::connect(Self, @tls.Client, String, Bytes, Int64, dcid? : Bytes, scid? : Bytes, cfg? : Config) -> Bytes raise
+pub fn ClientEndpoint::connect(Self, @tls.Client, String, Bytes, Int64, dcid? : Bytes, scid? : Bytes, cfg? : Config, congestion? : Congestion) -> Bytes raise
 pub fn ClientEndpoint::count(Self) -> Int32
 pub fn ClientEndpoint::ids(Self) -> Array[Bytes]
 pub fn ClientEndpoint::new(Config, rand~ : (Int32) -> Bytes) -> Self
@@ -212,6 +212,12 @@ pub(all) struct Config {
 }
 pub fn Config::default() -> Self
 
+#derive(Eq, @debug.Debug)
+pub(all) enum Congestion {
+  NewReno
+  Bbr
+}
+
 pub struct Conn {
   is_server : Bool
   initial_space : @packet.Space
@@ -237,6 +243,7 @@ pub fn Conn::space_on(Self, UInt64, Level) -> @packet.Space
 pub struct Endpoint[A] {
   conns : Map[Bytes, Session[A]]
   cfg : Config
+  congestion : Congestion
   // private fields
 }
 pub fn[A] Endpoint::add_path(Self[A], Bytes, UInt64, A, Bytes, Int64, nonce~ : Bytes) -> Bool
@@ -244,10 +251,10 @@ pub fn[A] Endpoint::close(Self[A], Bytes, UInt64, Bytes, Int64) -> Unit
 pub fn[A] Endpoint::conn(Self[A], Bytes) -> Session[A]?
 pub fn[A] Endpoint::conn_ids(Self[A]) -> Array[Bytes]
 pub fn[A] Endpoint::count(Self[A]) -> Int32
-pub fn[A] Endpoint::new(Config) -> Self[A]
+pub fn[A] Endpoint::new(Config, congestion? : Congestion) -> Self[A]
 pub fn[A] Endpoint::poll_out(Self[A], Int64) -> (Bytes, A)? raise
 pub fn[A : Eq] Endpoint::recv(Self[A], Bytes, A, Int64, wall? : Int64) -> Unit raise
-pub fn[A] Endpoint::server(Config, @tls.Server, rand~ : (Int32) -> Bytes, cid? : () -> Bytes, address? : (A) -> Bytes) -> Self[A]
+pub fn[A] Endpoint::server(Config, @tls.Server, rand~ : (Int32) -> Bytes, cid? : () -> Bytes, address? : (A) -> Bytes, congestion? : Congestion) -> Self[A]
 pub fn[A] Endpoint::take_busy(Self[A]) -> Array[Session[A]]
 pub fn[A] Endpoint::tick(Self[A], Int64) -> Unit
 
@@ -435,6 +442,7 @@ pub(all) struct Remembered {
 
 pub struct Sender {
   sched : @stream.Scheduler
+  congestion : Congestion
   recovery : @recovery.State
   mut datagram_max : UInt64
   max_datagram : Int64
@@ -446,7 +454,7 @@ pub struct Sender {
 pub fn Sender::abandon(Self, UInt64, UInt64) -> Unit
 pub fn Sender::advance_past(Self, Int64) -> Unit
 pub fn Sender::buffered(Self, UInt64) -> UInt64
-pub fn Sender::new(UInt64, UInt64, Int64, Int64, Int64, UInt64) -> Self
+pub fn Sender::new(UInt64, UInt64, Int64, Int64, Int64, UInt64, congestion? : Congestion) -> Self
 pub fn Sender::on_ack(Self, @frame.Frame, Int64) -> Unit raise
 pub fn Sender::on_max_data(Self, UInt64) -> Unit
 pub fn Sender::on_max_stream_data(Self, UInt64, UInt64) -> Unit

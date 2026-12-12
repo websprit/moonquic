@@ -334,6 +334,8 @@ assert_true(cubic.window() > 0L)
 assert_true(bbr.window() > 0L)
 ```
 
+For a live connection, pass `congestion=@conn.Congestion::Bbr` to `@conn.Client::new` or `@conn.Endpoint::server`. The same option works on `ClientEndpoint::connect`, `Endpoint::new` and `Sender::new`. Omitting it selects NewReno. Each connection and each additional path gets a fresh controller using the configured datagram size and recovery timers. The choice is local to the sender, so the two peers can use different algorithms.
+
 CUBIC follows a cubic function of the time since the last reduction and falls to 0.7 rather than to half. BBR sizes the window from the bandwidth-delay product times a probing gain and does not treat a loss as its congestion signal. Both get the clock and the round-trip sample through two defaulted `Control` methods, so a controller that only implements the original seven is unaffected.
 
 ## What is not here

@@ -34,6 +34,7 @@ pub fn ClientEndpoint::new(
 /// Start a connection to `server_name`, answering the id this endpoint knows it by. `scid` is
 /// the id this client calls itself; left out, it is drawn from `rand`. `dcid` is what the first
 /// Initial is addressed to; left out, it is drawn too, since nothing has named it yet.
+/// `congestion` applies only to this connection and defaults to NewReno.
 pub fn ClientEndpoint::connect(
   self : ClientEndpoint,
   config : @tls.Client,
@@ -43,6 +44,7 @@ pub fn ClientEndpoint::connect(
   dcid? : Bytes,
   scid? : Bytes,
   cfg? : Config,
+  congestion~ : Congestion = NewReno,
 ) -> Bytes raise {
   let own = match scid {
     Some(id) => id
@@ -73,6 +75,7 @@ pub fn ClientEndpoint::connect(
     target,
     own,
     wall,
+    congestion~,
     cfg=match cfg {
       Some(cfg) => cfg
       None => self.cfg

@@ -8,6 +8,8 @@
 pub struct Endpoint[A] {
   conns : Map[Bytes, Session[A]]
   cfg : Config
+  /// Each connection starts a fresh controller of this kind.
+  congestion : Congestion
   priv tls : @tls.Server?
   priv rand : (Int32) -> Bytes
   priv issue : () -> Bytes
@@ -28,10 +30,14 @@ pub let cid_size : Int32 = 8
 
 ///|
 /// A server holding no connections, handing `cfg` to each one it opens.
-pub fn[A] Endpoint::new(cfg : Config) -> Endpoint[A] {
+pub fn[A] Endpoint::new(
+  cfg : Config,
+  congestion~ : Congestion = NewReno,
+) -> Endpoint[A] {
   {
     conns: Map([]),
     cfg,
+    congestion,
     tls: None,
     rand: n => Bytes::make(n, 0),
     issue: () => Bytes::make(cid_size, 0),
@@ -47,6 +53,7 @@ pub fn[A] Endpoint::new(cfg : Config) -> Endpoint[A] {
 ///|
 /// A server that runs the TLS handshake itself: `tls` holds its certificate chain, key and ALPN
 /// protocols, and `rand` is the source of its handshake randomness.
+/// `congestion` defaults to NewReno and applies to every connection this server opens.
 ///
 /// `cid` makes the connection ids this server issues, `cid_size` bytes each; by default they are
 /// drawn from `rand`. A server behind something that routes datagrams by connection id (several
@@ -58,10 +65,12 @@ pub fn[A] Endpoint::server(
   rand~ : (Int32) -> Bytes,
   cid? : () -> Bytes,
   address? : (A) -> Bytes,
+  congestion~ : Congestion = NewReno,
 ) -> Endpoint[A] {
   {
     conns: Map([]),
     cfg,
+    congestion,
     tls: Some(tls),
     rand,
     issue: match cid {
@@ -114,6 +123,7 @@ fn[A] Endpoint::open(
         h.scid,
         self.cfg,
         now,
+        congestion=self.congestion,
         version=h.version,
       )
       self.conns[h.dcid] = c
@@ -150,6 +160,7 @@ fn[A] Endpoint::open(
         h.scid,
         self.cfg,
         now,
+        congestion=self.congestion,
         original~,
         initial=h.dcid,
         pending?=deferred,

@@ -281,6 +281,7 @@ fn[A] Session::new(
   tls? : @tls.Conn,
   pending? : Pending,
   version~ : UInt32 = @packet.version1,
+  congestion~ : Congestion = NewReno,
 ) -> Session[A] {
   // The Initial keys come from the Destination Connection ID of the packet that arrived, which
   // after a Retry is the id the Retry named rather than the first one (RFC 9001 §5.2).
@@ -298,6 +299,7 @@ fn[A] Session::new(
     cfg.max_ack_delay,
     cfg.granularity,
     cfg.max_frame,
+    congestion~,
   )
   {
     peer,

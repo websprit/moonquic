@@ -6,7 +6,10 @@
 // certificate.
 
 ///|
-fn make_client(alpn~ : Array[String] = ["h3"]) -> Client raise {
+fn make_client(
+  alpn~ : Array[String] = ["h3"],
+  streams_uni~ : UInt64 = 100UL,
+) -> Client raise {
   let dcid = b"\x83\x94\xc8\xf0\x3e\x51\x57\x08"
   let scid = b"\xaa\xbb\xcc\xdd"
   let params = Limits::new(
@@ -16,7 +19,7 @@ fn make_client(alpn~ : Array[String] = ["h3"]) -> Client raise {
     stream_data_bidi_remote=1_000_000UL,
     stream_data_uni=1_000_000UL,
     streams_bidi=100UL,
-    streams_uni=100UL,
+    streams_uni~,
   ).params()
   params.push({ kind: InitialScid, value: scid, })
   let config = @tls.Client::new(
@@ -32,6 +35,7 @@ fn make_client(alpn~ : Array[String] = ["h3"]) -> Client raise {
     dcid,
     scid,
     1767225600L,
+    cfg={ ..Config::default(), streams_uni, },
   )
 }
 

@@ -53,6 +53,13 @@ priv struct Held {
 }
 
 ///|
+/// A server stream awaiting permission to open. Its payload stays in Held.
+priv enum PendingUni {
+  Write
+  Reset(UInt64)
+}
+
+///|
 /// A probe duplicates a frame without declaring its original packet lost. Every
 /// copy shares one receipt. Only the newest copy may schedule another send,
 /// but an ACK for any outstanding copy settles the frame.
@@ -105,6 +112,8 @@ pub struct Sender {
   congestion : Congestion
   recovery : @recovery.State
   priv held : Map[UInt64, Held]
+  priv mut server_uni : UInt64
+  priv pending_uni : Map[UInt64, PendingUni]
   priv control : Array[Reliable[@frame.Frame]]
   priv in_packet : Map[Int64, Carried]
   priv late : Array[LateReceipt]
@@ -150,6 +159,8 @@ pub fn Sender::new(
     congestion,
     recovery: congestion.recovery(policy),
     held: Map([]),
+    server_uni: max_streams,
+    pending_uni: Map([]),
     control: [],
     in_packet: Map([]),
     late: [],
@@ -204,7 +215,48 @@ pub fn Sender::queue_stream(self : Sender, id : UInt64, bytes : Bytes) -> Unit {
   let size = bytes.length().to_uint64()
   held.parts.push({ offset: held.end, bytes, live: size, })
   held.end = held.end + size
-  self.sched.queue(id, size)
+  if self.uni_blocked(id) {
+    self.pending_uni[id] = Write
+  } else {
+    self.sched.queue(id, size)
+  }
+}
+
+///|
+/// RFC 9000 §4.6 limits stream numbers, not the number of active streams.
+/// Keep blocked writes out of the scheduler so they spend no byte credit.
+fn Sender::uni_blocked(self : Sender, id : UInt64) -> Bool {
+  !@stream.is_bidi(id) &&
+  !@stream.is_client(id) &&
+  @stream.sequence(id) >= self.server_uni
+}
+
+///|
+/// Initial transport parameters and MAX_STREAMS_UNI grant absolute credit.
+/// Admit each waiting stream once, including a FIN without any payload.
+fn Sender::on_max_server_uni(self : Sender, limit : UInt64) -> Unit {
+  guard limit > self.server_uni else { return }
+  self.server_uni = limit
+  self.pending_uni.retain((id, pending) => {
+    if @stream.sequence(id) >= limit {
+      return true
+    }
+    match pending {
+      Write =>
+        match self.held.get(id) {
+          Some(held) => {
+            self.sched.queue(id, held.end)
+            if held.finished {
+              self.sched.queue_fin(id)
+            }
+          }
+          None => self.sched.queue_fin(id)
+        }
+      Reset(code) =>
+        self.queue_control(ResetStream(id~, error_code=code, final_size=0UL))
+    }
+    false
+  })
 }
 
 ///|
@@ -243,7 +295,11 @@ pub fn Sender::pending_datagrams(self : Sender) -> Int32 {
 ///|
 /// Mark stream `id` finished.
 pub fn Sender::queue_fin(self : Sender, id : UInt64) -> Unit {
-  self.sched.queue_fin(id)
+  if self.uni_blocked(id) {
+    self.pending_uni[id] = Write
+  } else {
+    self.sched.queue_fin(id)
+  }
   if self.held.get(id) is Some(held) {
     held.finished = true
   }
@@ -275,6 +331,11 @@ pub fn Sender::on_max_stream_data(
 /// Stop sending on stream `id`: nothing queued or lost on it goes out from now on, and a
 /// RESET_STREAM tells the peer where it ended.
 pub fn Sender::abandon(self : Sender, id : UInt64, code : UInt64) -> Unit {
+  if self.pending_uni.contains(id) {
+    self.held.remove(id)
+    self.pending_uni[id] = Reset(code)
+    return
+  }
   guard self.held.get(id) is Some(held) else { return }
   self.held.remove(id)
   self.sched.cancel(id)

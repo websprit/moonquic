@@ -301,6 +301,8 @@ fn[A] Session::new(
     cfg.max_frame,
     congestion~,
   )
+  // A server has no unidirectional stream credit until the client grants it.
+  sender.server_uni = 0UL
   {
     peer,
     cid,
@@ -533,6 +535,7 @@ pub fn[A] Session::apply_peer_params(
   // §18.2: the initial flow-control parameters are a MAX_DATA and a MAX_STREAM_DATA on
   // every stream, delivered the moment the handshake carries them.
   self.sender.on_max_data(peer.data)
+  self.sender.on_max_server_uni(peer.streams_uni)
   // RFC 9221 §3: the peer's max_datagram_frame_size is how large a DATAGRAM frame it will
   // accept; zero means it accepts none.
   self.sender.on_peer_datagram(peer.datagram_frame)
@@ -1060,6 +1063,7 @@ fn[A] Session::on_frames(
       }
       MaxData(v) => self.sender.on_max_data(v)
       MaxStreamData(id~, max~) => self.sender.on_max_stream_data(id, max)
+      MaxStreams(bidi=false, max~) => self.sender.on_max_server_uni(max)
       Stream(id~, offset~, fin~, data~) if live =>
         self.on_stream(level, id, offset, data, fin, now)
       ResetStream(id~, error_code~, final_size~) if live => {

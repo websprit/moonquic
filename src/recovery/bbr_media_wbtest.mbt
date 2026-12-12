@@ -172,3 +172,30 @@ test "reordered ACKs from the same flight cannot exhaust Startup" {
   }
   assert_eq(cc.mode(), Drain)
 }
+
+///|
+test "steady deliveries clock Startup when the largest ACK is for an untracked packet" {
+  let cc = Bbr::new()
+  let s = State::new(control=cc)
+  s.on_sent(0L, at=0L, size=1200L)
+  let first : @frame.Frame = Ack(largest=0UL, delay=0UL, first_range=0UL, ranges=[])
+  ignore(s.on_ack(first, 50_000L, ack_delay=0L))
+  for k in 0..<6 {
+    let base = k.to_int64() * 11L + 1L
+    let at = k.to_int64() * 60_000L + 50_000L
+    for j in 0..<10 {
+      s.on_sent(base + j.to_int64(), at~, size=1200L)
+    }
+    // ACK-only packet numbers advance the sender but never enter Flight.
+    let ack : @frame.Frame = Ack(
+      largest=(base + 10L).reinterpret_as_uint64(),
+      delay=0UL,
+      first_range=10UL,
+      ranges=[],
+    )
+    ignore(s.on_ack(ack, at + 60_000L, ack_delay=0L))
+    assert_eq(s.in_flight(), 0L)
+  }
+  assert_eq(s.rtt().smoothed(), 50_000L)
+  assert_eq(cc.mode(), ProbeBw)
+}

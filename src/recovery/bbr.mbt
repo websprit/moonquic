@@ -88,6 +88,7 @@ pub struct Bbr {
   // decision, in the same monotonic clock as the delivery samples.
   priv mut latest_ack_sent_at : Int64
   priv mut startup_round_at : Int64
+  priv mut startup_round_end : Int64
   mut cycle : Int32
   mut cycle_at : Int64
   priv mut probe_loss : Bool
@@ -130,6 +131,7 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     full_bw_count: 0,
     latest_ack_sent_at: -1,
     startup_round_at: -1,
+    startup_round_end: 0,
     cycle: 0,
     cycle_at: 0,
     probe_loss: false,
@@ -278,6 +280,7 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.full_bw_count = 0
   self.latest_ack_sent_at = -1L
   self.startup_round_at = -1L
+  self.startup_round_end = 0L
   self.mode = ProbeRtt
   self.probe_loss = false
   self.lost_bytes = 0L
@@ -297,6 +300,16 @@ fn Bbr::start_sampling(self : Bbr, now : Int64) -> Unit {
   if self.mode == ProbeRtt {
     self.probe_rtt_at = now
   }
+}
+
+///|
+/// An ACK-only packet can be the largest acknowledged packet, in which
+/// case State cannot take a new RTT sample. Once delivery passes all bytes
+/// outstanding here, some data from a later flight must have arrived.
+/// Losses cannot advance this fallback because only ACKs add to delivered.
+fn Bbr::begin_startup_round(self : Bbr, now : Int64) -> Unit {
+  self.startup_round_at = now
+  self.startup_round_end = self.delivered + self.in_flight
 }
 
 ///|
@@ -379,13 +392,14 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
       if self.btl_bw >= self.full_bw * 1.25 {
         self.full_bw = self.btl_bw
         self.full_bw_count = 0
-        self.startup_round_at = now
+        self.begin_startup_round(now)
       } else if self.latest_ack_sent_at < 0L ||
-        self.latest_ack_sent_at > self.startup_round_at {
+        self.latest_ack_sent_at > self.startup_round_at ||
+        self.delivered > self.startup_round_end {
         // As in MsQuic, only a new flight can prove a plateau. A train
         // of delayed ACKs can span several minimum RTTs. Controls driven
         // without packet RTT feedback retain the timed fallback.
-        self.startup_round_at = now
+        self.begin_startup_round(now)
         self.full_bw_count = self.full_bw_count + 1
         if self.full_bw_count >= 3 {
           self.mode = Drain
@@ -440,7 +454,7 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
           self.mode = Startup
           self.resume_startup = false
           self.full_bw_count = 0
-          self.startup_round_at = now
+          self.begin_startup_round(now)
           self.start_sampling(now)
         } else {
           self.mode = ProbeBw
@@ -572,6 +586,7 @@ pub impl Control for Bbr with fn on_new_path(self) {
   self.full_bw_count = fresh.full_bw_count
   self.latest_ack_sent_at = fresh.latest_ack_sent_at
   self.startup_round_at = fresh.startup_round_at
+  self.startup_round_end = fresh.startup_round_end
   self.cycle = fresh.cycle
   self.cycle_at = fresh.cycle_at
   self.lost_bytes = 0L

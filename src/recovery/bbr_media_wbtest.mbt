@@ -117,3 +117,36 @@ test "recovery pacing stops on clean delivery, a stale sample or a path reset" {
     }
   }
 }
+
+///|
+test "an idle subscriber just below the min-RTT expiry does not probe into its first media flight" {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=60_000L, now=0L)
+  cc.on_sent(120L)
+  cc.on_ack_at(120L, now=60_000L)
+  cc.on_sent(12_000L)
+  cc.on_ack_at(1200L, now=9_990_000L)
+  cc.on_rtt(sample=65_000L, now=9_990_000L)
+  cc.on_ack_at(3600L, now=10_010_000L)
+  assert_eq(cc.mode(), Startup)
+  assert_true(cc.window() >= 12_000L)
+  assert_eq(cc.min_rtt(), 60_000L)
+}
+
+///|
+test "ProbeRTT interrupted an active first flight before full bandwidth was found" {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=60_000L, now=0L)
+  cc.on_sent(12_000L)
+  cc.on_ack_at(1200L, now=60_000L)
+  cc.on_ack_at(1200L, now=10_000_001L)
+  assert_eq(cc.mode(), ProbeRtt)
+  assert_eq(cc.window(), 4800L)
+  cc.on_rtt(sample=62_000L, now=10_010_000L)
+  cc.on_ack_at(1200L, now=10_199_999L)
+  assert_eq(cc.mode(), ProbeRtt)
+  cc.on_ack_at(1200L, now=10_200_001L)
+  assert_eq(cc.mode(), Startup)
+  assert_true(cc.window() <= 6000L)
+  assert_true(cc.pacing_rate().unwrap() > 0.5)
+}

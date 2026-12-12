@@ -241,6 +241,8 @@ test "the probe-bandwidth cycle walks a round per position" {
 ///|
 test "probe-rtt waits for a quiet path, holds four datagrams, and leaves on a sample" {
   let cc = Bbr::new()
+  // Model a steady path. An interrupted Startup resumes its own search.
+  cc.mode = ProbeBw
   cc.on_rtt(sample=1000L, now=0L)
   cc.on_ack_at(1200L, now=1000L)
   assert_eq(cc.mode() is ProbeRtt, false)
@@ -261,6 +263,7 @@ test "probe-rtt waits for a quiet path, holds four datagrams, and leaves on a sa
 test "probe-rtt refreshes the minimum even on an unchanged or slower path" {
   for sample in [1000L, 1500L] {
     let cc = Bbr::new()
+    cc.mode = ProbeBw
     cc.on_rtt(sample=1000L, now=0L)
     cc.on_ack_at(1200L, now=1000L)
     cc.on_ack_at(1200L, now=12_000_000L)

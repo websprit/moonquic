@@ -90,6 +90,7 @@ pub struct Bbr {
   priv mut lost_bytes : Int64
   priv mut recovery_rate : Double
   priv mut resumed : Bool
+  priv mut resume_startup : Bool
   mut probe_rtt_at : Int64
   /// Whether a round-trip sample arrived during the probe-RTT stay, which is what lets it end.
   mut probe_rtt_done : Bool
@@ -129,6 +130,7 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     lost_bytes: 0L,
     recovery_rate: 0.0,
     resumed: false,
+    resume_startup: false,
     probe_rtt_at: 0,
     probe_rtt_done: false,
     policy,
@@ -273,6 +275,7 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.lost_bytes = 0L
   self.recovery_rate = 0.0
   self.resumed = false
+  self.resume_startup = true
   self.sample_at = -1L
   self.probe_rtt_done = false
 }
@@ -308,19 +311,31 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
   if self.resumed &&
     self.mode != ProbeRtt &&
     self.min_rtt_at >= 0L &&
-    now - self.min_rtt_at > 10_000_000L &&
     now - self.sample_at > 2L * self.min_rtt {
-    self.min_rtt_at = -1L
-    self.sample_at = -1L
+    if now - self.min_rtt_at > 10_000_000L {
+      self.min_rtt_at = -1L
+      self.sample_at = -1L
+    } else if self.mode == Startup &&
+      now - self.sample_at >= probe_rtt_period &&
+      self.delivered - size < bbr_initial_window(self.policy) {
+      // A subscriber can finish its control exchange just under ten
+      // seconds before media arrives. The empty pipe was already quiet
+      // for a full probe period. Keep the still-valid minimum and give
+      // the first flight a fresh sampling interval. Otherwise ProbeRTT
+      // can interrupt Startup and then pace at the control exchange rate.
+      self.min_rtt_at = now
+      self.full_bw_count = 0
+      self.sample_at = -1L
+    }
   }
   self.resumed = false
   if self.sample_at < 0L {
     self.start_sampling(now)
   }
   let elapsed = now - self.sample_at
-  // Persistent loss clears the bandwidth model. The four-packet probe
-  // (possibly followed by a long idle interval) cannot measure capacity.
-  let restarting = self.mode == ProbeRtt && self.btl_bw == 0.0
+  // A four-packet probe cannot establish capacity for an unfinished
+  // Startup or after persistent congestion reset the bandwidth model.
+  let restarting = self.mode == ProbeRtt && self.resume_startup
   if !restarting && elapsed >= self.min_rtt && elapsed > 0L {
     let bytes = self.delivered - self.sample_delivered
     let rate = bytes.to_double() / elapsed.to_double()
@@ -370,6 +385,7 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
     self.min_rtt_at >= 0L &&
     self.mode != ProbeRtt &&
     now - self.min_rtt_at > 10_000_000L {
+    self.resume_startup = self.mode == Startup
     self.mode = ProbeRtt
     self.probe_loss = false
     self.probe_rtt_at = now
@@ -408,6 +424,8 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
         self.min_rtt_at = now
         if restarting {
           self.mode = Startup
+          self.resume_startup = false
+          self.full_bw_count = 0
           self.start_sampling(now)
         } else {
           self.mode = ProbeBw
@@ -536,6 +554,7 @@ pub impl Control for Bbr with fn on_new_path(self) {
   self.recovery_rate = 0.0
   self.probe_loss = false
   self.resumed = false
+  self.resume_startup = false
   self.probe_rtt_at = fresh.probe_rtt_at
   self.probe_rtt_done = fresh.probe_rtt_done
 }

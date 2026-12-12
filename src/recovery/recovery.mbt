@@ -225,9 +225,25 @@ pub fn Flight::on_sent(
 /// Process an ACK's acknowledged ranges: drop every outstanding packet that falls in one,
 /// advance the largest acknowledged, and answer with the bytes taken out of flight.
 pub fn Flight::on_ack(self : Flight, ranges : Array[(Int64, Int64)]) -> Int64 {
+  guard !ranges.is_empty() else { return 0L }
+  // Callers can supply unordered ranges. Bound this ACK independently
+  // of the high-water mark, since an older ACK can still close a gap.
+  let mut largest = ranges[0].1
+  for r in ranges {
+    if r.1 > largest {
+      largest = r.1
+    }
+  }
+  if largest > self.largest_acked {
+    self.largest_acked = largest
+  }
   let kept : Array[Sent] = []
   let mut freed = 0L
   for p in self.packets {
+    if p.pn > largest {
+      kept.push(p)
+      continue
+    }
     let mut acked = false
     for r in ranges {
       if p.pn >= r.0 && p.pn <= r.1 {
@@ -242,11 +258,6 @@ pub fn Flight::on_ack(self : Flight, ranges : Array[(Int64, Int64)]) -> Int64 {
     }
   }
   self.packets = kept
-  for r in ranges {
-    if r.1 > self.largest_acked {
-      self.largest_acked = r.1
-    }
-  }
   freed
 }
 
@@ -547,13 +558,18 @@ pub fn State::on_new_path(self : State) -> Unit {
 
 ///|
 /// A late ACK proved a packet declared lost was reordered (RFC 9002 §6.1.1).
-/// For 16 smoothed RTTs tolerate a similar gap, up to 16 packets. This
+/// For 16 smoothed RTTs tolerate a similar gap. Large flights can span more
+/// than 16 packets within a single jitter interval. Only a proven gap can
+/// raise that cap, up to one third of the flight or 32 packets. The
+/// separate time threshold still bounds the wait for a true loss. This
 /// feedback never removes bytes from flight or updates the RTT a second time.
 pub fn State::on_spurious_loss(self : State, pn : Int64, now : Int64) -> Unit {
   let largest = self.flight.largest_acked()
   guard pn >= 0L && pn < largest && self.rtt.sampled else { return }
   let gap = largest - pn
-  let packets = if gap >= 16L { 16L } else { gap + 1L }
+  let flight = self.control.in_flight() / self.policy.datagram.max(1L)
+  let cap = (flight / 3L).max(16L).min(32L)
+  let packets = if gap >= cap { cap } else { gap + 1L }
   if packets > self.policy.packets &&
     (now >= self.reorder_until || packets >= self.reorder_packets) {
     self.reorder_packets = packets

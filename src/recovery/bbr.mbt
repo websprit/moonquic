@@ -18,8 +18,8 @@ pub(all) enum Mode {
   Drain
   /// Walk the gain around 1 to probe for more bandwidth, then yield it.
   ProbeBw
-  /// Hold the window at the minimum for one round trip so the path drains and a fresh
-  /// round-trip minimum can be sampled.
+  /// Use a reduced window for a fresh round-trip sample. Without a stable model,
+  /// use the four-datagram floor.
   ProbeRtt
 }
 
@@ -54,12 +54,12 @@ fn cwnd_gain(mode : Mode) -> Double {
 }
 
 ///|
-/// How long BBR holds the window at its floor so the path can drain and a fresh round-trip
+/// How long BBR holds a reduced window so the path can drain and a fresh round-trip
 /// minimum can be sampled (draft-cardwell-iccrg-bbr §4.4). 200 milliseconds, as BBR uses.
 let probe_rtt_period : Int64 = 200_000L
 
 ///|
-/// How many datagrams the window holds while sampling the round trip. Four packets is BBR's
+/// The minimum number of datagrams while sampling the round trip. Four packets is BBR's
 /// floor for the stay: enough for the peer's acknowledgement to come back, small enough that
 /// the queue empties.
 let probe_rtt_datagrams : Int64 = 4L
@@ -96,6 +96,7 @@ pub struct Bbr {
   priv mut recovery_rate : Double
   priv mut resumed : Bool
   priv mut resume_startup : Bool
+  priv mut probe_rtt_window : Int64
   mut probe_rtt_at : Int64
   /// Whether a round-trip sample arrived during the probe-RTT stay, which is what lets it end.
   mut probe_rtt_done : Bool
@@ -139,6 +140,7 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     recovery_rate: 0.0,
     resumed: false,
     resume_startup: false,
+    probe_rtt_window: 0,
     probe_rtt_at: 0,
     probe_rtt_done: false,
     policy,
@@ -190,8 +192,8 @@ pub fn Bbr::bdp(self : Bbr) -> Int64 {
 ///|
 /// The window the model asks for: the bandwidth-delay product times the mode's window gain,
 /// three datagrams of headroom, floored at the minimum. A loss leaves it unchanged, which is
-/// what tells BBR from NewReno. While the round trip is being sampled the window is held at
-/// four datagrams whatever the model says, so the queue the last cycle built can drain.
+/// what tells BBR from NewReno. A periodic RTT probe uses a reduced window
+/// fixed at entry, with four datagrams as the floor.
 pub fn Bbr::target(self : Bbr) -> Int64 {
   // The initial window stands until a complete delivery interval gives a usable rate.
   if self.mode == Startup && self.btl_bw == 0.0 {
@@ -200,7 +202,7 @@ pub fn Bbr::target(self : Bbr) -> Int64 {
   if self.mode == ProbeRtt {
     let floor = self.minimum()
     let window = probe_rtt_datagrams * self.policy.datagram
-    return if window > floor { window } else { floor }
+    return self.probe_rtt_window.max(window).max(floor)
   }
   let scaled = (self.bdp().to_double() * cwnd_gain(self.mode)).to_int64()
   let want = scaled + 3L * self.policy.datagram
@@ -287,6 +289,7 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.recovery_rate = 0.0
   self.resumed = false
   self.resume_startup = true
+  self.probe_rtt_window = 0L
   self.sample_at = -1L
   self.probe_rtt_done = false
 }
@@ -360,9 +363,10 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
   if !restarting && elapsed >= self.min_rtt && elapsed > 0L {
     let bytes = self.delivered - self.sample_delivered
     let rate = bytes.to_double() / elapsed.to_double()
-    // Retries spend the same tokens as fresh data. Replace at most an
-    // eighth of the delivered rate for one busy round. A stale interval,
-    // severe loss or falling delivery must not justify faster sends.
+    // Retransmissions consume pacing tokens. Only consecutive busy
+    // delivery rounds with measured loss and no RTT inflation qualify
+    // for a larger allowance. Never add it to the bandwidth model.
+    let continuing = self.recovery_rate > 0.0
     self.recovery_rate = 0.0
     if self.mode == ProbeBw &&
       elapsed <= 2L * self.min_rtt &&
@@ -370,11 +374,8 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
       self.lost_bytes <= bytes / 2L &&
       rate >= 0.75 * self.btl_bw {
       let lost_rate = self.lost_bytes.to_double() / elapsed.to_double()
-      self.recovery_rate = if lost_rate < rate / 8.0 {
-        lost_rate
-      } else {
-        rate / 8.0
-      }
+      let limit = if continuing { rate / 5.0 } else { rate / 8.0 }
+      self.recovery_rate = if lost_rate < limit { lost_rate } else { limit }
     }
     self.lost_bytes = 0L
     if rate > self.btl_bw {
@@ -413,6 +414,15 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
     self.min_rtt_at >= 0L &&
     self.mode != ProbeRtt &&
     now - self.min_rtt_at > 10_000_000L {
+    // Four packets alone can starve active streams for the whole probe.
+    // Drain to at most half of both the modeled pipe and the observed
+    // pre-ACK flight, subject to the floor. Freeze that cap before RTT
+    // sampling starts. Startup and persistent resets lack a stable model.
+    self.probe_rtt_window = if self.mode == ProbeBw {
+      self.bdp().min(self.in_flight + size) / 2L
+    } else {
+      0L
+    }
     self.resume_startup = self.mode == Startup
     self.mode = ProbeRtt
     self.probe_loss = false
@@ -594,6 +604,7 @@ pub impl Control for Bbr with fn on_new_path(self) {
   self.probe_loss = false
   self.resumed = false
   self.resume_startup = false
+  self.probe_rtt_window = fresh.probe_rtt_window
   self.probe_rtt_at = fresh.probe_rtt_at
   self.probe_rtt_done = fresh.probe_rtt_done
 }

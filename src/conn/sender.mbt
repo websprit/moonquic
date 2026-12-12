@@ -558,9 +558,12 @@ pub fn Sender::on_ack(
   }
   let lost = self.recovery.on_ack(frame, now, ack_delay=delay)
   let acked = frame.acked()
+  // Frame::acked returns ascending ranges. Most packets in a busy
+  // flight are newer than the newest range of this ACK.
+  let largest = if acked.is_empty() { 0UL } else { acked[acked.length() - 1].1 }
   let covers = fn(pn : Int64) -> Bool {
     let number = pn.reinterpret_as_uint64()
-    acked.any(r => number >= r.0 && number <= r.1)
+    number <= largest && acked.any(r => number >= r.0 && number <= r.1)
   }
   self.in_packet.retain((pn, carried) => {
     if covers(pn) {

@@ -199,3 +199,84 @@ test "steady deliveries clock Startup when the largest ACK is for an untracked p
   assert_eq(s.rtt().smoothed(), 50_000L)
   assert_eq(cc.mode(), ProbeBw)
 }
+
+///|
+test "periodic ProbeRTT drains a busy flight without stalling large BDP streams" {
+  for
+    (busy, expected) in [
+      (180_000L, 60_000L),
+      (48_000L, 24_000L),
+      (6000L, 4800L),
+    ] {
+    let cc = Bbr::new()
+    cc.on_rtt(sample=60_000L, now=0L)
+    cc.mode = ProbeBw
+    cc.btl_bw = 2.0
+    cc.on_sent(busy + 1200L)
+    cc.on_ack_at(1200L, now=9_999_001L)
+    cc.on_ack_at(1200L, now=10_000_001L)
+    assert_eq(cc.mode(), ProbeRtt)
+    assert_eq(cc.window(), expected)
+    // A queued RTT sample must not expand the probing allowance.
+    cc.on_rtt(sample=130_000L, now=10_001_000L)
+    cc.on_ack_at(1200L, now=10_199_999L)
+    assert_eq(cc.window(), expected)
+    cc.on_ack_at(1200L, now=10_200_001L)
+    assert_eq(cc.mode(), ProbeBw)
+    cc.on_persistent()
+    assert_eq(cc.target(), 4800L)
+  }
+}
+
+///|
+test "a second busy recovery round can replace at most one fifth without growing the model" {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=60_000L, now=0L)
+  cc.mode = ProbeBw
+  cc.cycle = 2
+  cc.btl_bw = 1.0
+  cc.on_sent(40_000L)
+  for i in 1..<=3 {
+    cc.on_sent(75_000L)
+    cc.on_lost(15_000L)
+    cc.on_ack_at(60_000L, now=60_000L * i.to_int64())
+    assert_eq(cc.bandwidth(), 1.0)
+    assert_eq(cc.pacing_rate(), Some(if i == 2 { 1.2 } else { 1.125 }))
+    if i == 2 {
+      cc.on_rtt(sample=96_000L, now=121_000L)
+      assert_eq(cc.pacing_rate(), Some(1.0))
+    }
+  }
+  cc.on_sent(60_000L)
+  cc.on_ack_at(60_000L, now=240_000L)
+  assert_eq(cc.pacing_rate(), Some(1.0))
+}
+
+///|
+test "large flights learn the observed reorder distance without weakening the loss timer" {
+  for
+    (n, gap, packets) in [
+      (10, 24L, 16L),
+      (90, 24L, 25L),
+      (90, 36L, 30L),
+      (120, 39L, 32L),
+    ] {
+    let state = State::new(control=Bbr::new())
+    state.on_sent(40L, at=0L, size=1200L)
+    ignore(
+      state.on_ack(
+        Ack(largest=40UL, delay=0UL, first_range=0UL, ranges=[]),
+        60_000L,
+        ack_delay=0L,
+      ),
+    )
+    for i in 0..<n {
+      state.on_sent(41L + i.to_int64(), at=60_000L, size=state.policy.datagram)
+    }
+    state.on_spurious_loss(40L - gap, 61_000L)
+    assert_eq(state.reorder_packets, packets)
+    assert_eq(state.loss_delay(61_000L), 75_000L)
+    state.on_new_path()
+    assert_eq(state.reorder_until, -1L)
+  }
+}

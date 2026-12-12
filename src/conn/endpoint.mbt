@@ -15,6 +15,9 @@ pub struct Endpoint[A] {
   priv issue : () -> Bytes
   priv aliases : Map[Bytes, Bytes]
   priv stateless : Array[(Bytes, A)]
+  // Cache only ids. The public connection table owns the sessions.
+  priv mut poll_ids : Array[Bytes]
+  priv mut poll_next : Int32
   priv busy : Array[Session[A]]
   priv reset_key : Bytes
   /// The key a Retry's address validation token is tagged with, and how this endpoint names a
@@ -43,6 +46,8 @@ pub fn[A] Endpoint::new(
     issue: () => Bytes::make(cid_size, 0),
     aliases: Map([]),
     stateless: [],
+    poll_ids: [],
+    poll_next: 0,
     busy: [],
     reset_key: Bytes::make(32, 0),
     token_key: Bytes::make(16, 0),
@@ -79,6 +84,8 @@ pub fn[A] Endpoint::server(
     },
     aliases: Map([]),
     stateless: [],
+    poll_ids: [],
+    poll_next: 0,
     busy: [],
     reset_key: rand(32),
     token_key: rand(16),
@@ -414,7 +421,8 @@ fn[A] Endpoint::lookup_short(
 
 ///|
 /// The next datagram to put on the wire and the peer to send it to, or `None` when no
-/// connection has one ready.
+/// connection has one ready. Give each connection one turn per round,
+/// including packets sent on additional paths.
 pub fn[A] Endpoint::poll_out(
   self : Endpoint[A],
   now : Int64,
@@ -422,8 +430,24 @@ pub fn[A] Endpoint::poll_out(
   if self.stateless.length() > 0 {
     return Some(self.stateless.remove(0))
   }
-  for cid in self.conns.keys().collect() {
-    guard self.conns.get(cid) is Some(conn) else { continue }
+  let mut remaining = self.conns.length()
+  if self.poll_ids.length() != remaining {
+    self.poll_ids = self.conn_ids()
+  }
+  while remaining > 0 {
+    if self.poll_next >= self.poll_ids.length() {
+      self.poll_next = 0
+    }
+    let cid = self.poll_ids[self.poll_next]
+    guard self.conns.get(cid) is Some(conn) else {
+      // A removal and an insertion between polls can leave the count
+      // unchanged. Visit the new table before reporting an idle endpoint.
+      self.poll_ids = self.conn_ids()
+      remaining = self.poll_ids.length()
+      continue
+    }
+    self.poll_next += 1
+    remaining -= 1
     if conn.probes.length() > 0 {
       return Some(conn.probes.remove(0))
     }

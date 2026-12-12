@@ -204,6 +204,34 @@ test "pn space: a gap in received packets produces a multi-range ACK" {
 }
 
 ///|
+test "pn space: ACKs fit a short budget without treating old gaps as received" {
+  let s = Space::new()
+  for i in 0..<1100 {
+    s.on_packet_received(i.to_int64() * 20L, true)
+  }
+  guard s.build_ack(80) is Some(ack) else { fail("expected an ACK") }
+  assert_true(@frame.encode(ack).length() <= 48)
+  let ranges = ack.acked()
+  assert_true(ranges.length() >= 16)
+  assert_eq(ranges[ranges.length() - 1], (21980UL, 21980UL))
+  for i, (lo, hi) in ranges {
+    assert_eq(lo, hi)
+    assert_eq(hi, (1100 - ranges.length() + i).to_uint64() * 20UL)
+  }
+  assert_false(s.ack_pending())
+  assert_true(s.seen(0))
+  assert_false(s.seen(1))
+  assert_true(s.seen(20))
+  assert_false(s.seen(21979))
+  s.on_packet_received(21979, true)
+  guard s.build_ack(0) is Some(Ack(largest~, first_range~, ..)) else {
+    fail("expected an ACK after a reordered packet")
+  }
+  assert_eq(largest, 21980UL)
+  assert_eq(first_range, 1UL)
+}
+
+///|
 test "short header encodes its first byte per RFC 9000 §17.3" {
   // spin set, key phase clear, packet-number length 2 -> 0x40 | 0x20 | 0x01 = 0x61.
   let h : Short = {

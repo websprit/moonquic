@@ -433,13 +433,22 @@ pub fn Keys::protect(
   at~ : Int32,
   size~ : Int32,
 ) -> Bytes {
-  let mask = self.mask(packet[at + 4:at + 4 + sample])
-  let out = bytes(packet)
-  out[0] = out[0] ^ (mask[0].to_int() & masked(out[0]))
-  for i = 0; i < size; i = i + 1 {
-    out[at + i] = out[at + i] ^ mask[1 + i].to_int()
-  }
-  pack(out)
+  let cut = at + size
+  self.protect_parts(packet[:cut], packet[cut:], size)
+}
+
+///|
+fn Keys::protect_parts(
+  self : Keys,
+  header : BytesView,
+  body : BytesView,
+  size : Int32,
+) -> Bytes {
+  let start = 4 - size
+  let mask = self.mask(body[start:start + sample])
+  let first = header[0].to_int() ^
+    (mask[0].to_int() & masked(header[0].to_int()))
+  join_packet(header, body, mask, first, size)
 }
 
 ///|
@@ -455,12 +464,8 @@ pub fn Keys::unprotect(
   let first = packet[0].to_int() ^
     (mask[0].to_int() & masked(packet[0].to_int()))
   let size = (first & 0x03) + 1
-  let out = bytes(packet)
-  out[0] = first
-  for i = 0; i < size; i = i + 1 {
-    out[at + i] = out[at + i] ^ mask[1 + i].to_int()
-  }
-  (pack(out), size)
+  let cut = at + size
+  (join_packet(packet[:cut], packet[cut:], mask, first, size), size)
 }
 
 ///|
@@ -483,10 +488,7 @@ pub fn Keys::seal(
     plain=payload,
     aad=header,
   )
-  let buf = Buffer()
-  buf.write_bytesview(header)
-  buf.write_bytesview(body)
-  self.protect(buf.to_bytes()[:], at=header.length() - size, size~)
+  self.protect_parts(header, body[:], size)
 }
 
 ///|
@@ -525,7 +527,9 @@ pub fn Keys::open(
   if at < 0 || packet.length() < at + 4 + sample {
     return None
   }
-  let (recovered, size) = self.unprotect(packet, at~)
+  // Only the header changes. Authenticate the ciphertext in its original
+  // datagram, including when this is the first of several coalesced packets.
+  let (recovered, size) = self.unprotect(packet[:at + 4 + sample], at~)
   // `unprotect` has just read these bytes, so the read cannot come up short.
   let truncated = @fixed.read_uint(recovered[:], at~, size~)
     .unwrap()
@@ -536,14 +540,14 @@ pub fn Keys::open(
   // read correctly; a short header's payload runs to the end of the datagram.
   let stop = match tail {
     Some((_, t)) => t.at + t.length.to_int()
-    None => recovered.length()
+    None => packet.length()
   }
-  if from > stop || stop > recovered.length() {
+  if from > stop || stop > packet.length() {
     return None
   }
   let plain = (self.suite.aead)(self.key).open(
     nonce=self.nonce_at(path, number)[:],
-    cipher=recovered[from:stop],
+    cipher=packet[from:stop],
     aad=recovered[0:from],
   ) catch {
     _ => return None
@@ -636,21 +640,23 @@ pub fn token_ok(
 }
 
 ///|
-/// A view as mutable bytes, since protection XORs a few of them in place.
-fn bytes(b : BytesView) -> Array[Int32] {
-  let out = Array::make(b.length(), 0)
-  for i = 0; i < b.length(); i = i + 1 {
-    out[i] = b[i].to_int()
+/// Copy unchanged spans directly. Only the first byte and the one to four
+/// packet-number bytes need individual writes.
+fn join_packet(
+  header : BytesView,
+  body : BytesView,
+  mask : Bytes,
+  first : Int32,
+  size : Int32,
+) -> Bytes {
+  let at = header.length() - size
+  let buf = Buffer(capacity=header.length() + body.length())
+  buf.write_byte(first.to_byte())
+  buf.write_bytesview(header[1:at])
+  for i in 0..<size {
+    buf.write_byte((header[at + i].to_int() ^ mask[i + 1].to_int()).to_byte())
   }
-  out
-}
-
-///|
-fn pack(out : Array[Int32]) -> Bytes {
-  let buf = Buffer()
-  for v in out {
-    buf.write_byte(v.to_byte())
-  }
+  buf.write_bytesview(body)
   buf.to_bytes()
 }
 

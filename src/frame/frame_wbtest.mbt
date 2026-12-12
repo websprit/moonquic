@@ -452,6 +452,58 @@ test "ack: out-of-order and duplicate additions coalesce" {
 }
 
 ///|
+test "ack: reordered additions preserve every gap, including both ends" {
+  let set = Seen::new()
+  for pn in [6, 1, 12, 4, 9, 11, 0, 2, 9, 7, 6] {
+    set.add(pn.to_uint64())
+  }
+  assert_eq(set.ranges(), [(0, 2), (4, 4), (6, 7), (9, 9), (11, 12)])
+  for pn in 0..<14 {
+    assert_eq(set.contains(pn.to_uint64()), ![3, 5, 8, 10, 13].contains(pn))
+  }
+  for pn in [8, 3, 10, 5] {
+    set.add(pn.to_uint64())
+  }
+  assert_eq(set.ranges(), [(0, 12)])
+}
+
+///|
+test "ack: budget counts the range count growing to two bytes" {
+  let set = Seen::new()
+  assert_eq(set.ack(0, max_bytes=48), None)
+  for i in 0..<65 {
+    set.add(2UL * i.to_uint64())
+  }
+  // One byte of type, two of largest, one each of delay and first range.
+  // The 64th pair costs two bytes plus one for widening the count.
+  guard set.ack(0, max_bytes=134) is Some(short) else { fail("expected ACK") }
+  assert_eq(encode(short).length(), 132)
+  assert_eq(short.acked().length(), 64)
+  guard set.ack(0, max_bytes=135) is Some(full) else { fail("expected ACK") }
+  assert_eq(encode(full).length(), 135)
+  assert_eq(full.acked(), set.ranges())
+  guard set.fields() is Some((_, _, pairs)) else { fail("missing fields") }
+  assert_eq(pairs.length(), 64)
+}
+
+///|
+test "ack: large packet numbers and delay fit only whole ranges" {
+  let set = Seen::new()
+  set.add(0UL)
+  set.add(0x3fff_ffff_ffff_ffffUL)
+  // One byte for type, eight each for largest and delay, one each for
+  // count and first range. The next pair has an eight-byte gap.
+  let delay = 1UL << 30
+  assert_eq(set.ack(delay, max_bytes=18), None)
+  guard set.ack(delay, max_bytes=27) is Some(ack) else { fail("expected ACK") }
+  assert_eq(encode(ack).length(), 19)
+  assert_eq(ack.acked(), [(0x3fff_ffff_ffff_ffffUL, 0x3fff_ffff_ffff_ffffUL)])
+  guard set.ack(delay, max_bytes=28) is Some(both) else { fail("expected ACK") }
+  assert_eq(encode(both).length(), 28)
+  assert_eq(both.acked(), set.ranges())
+}
+
+///|
 test "ack: empty set has no fields" {
   let set = Seen::new()
   assert_eq(set.is_empty(), true)

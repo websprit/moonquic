@@ -506,16 +506,15 @@ pub fn Space::ack_pending(self : Space) -> Bool {
 }
 
 ///|
-/// Build the ACK frame acknowledging everything received so far with the given
-/// `ack_delay`, and clear the pending flag. `None` when nothing has been received.
+/// Build an ACK for the latest ranges and clear the pending flag. Leave
+/// space for stream data when piggybacked. The complete received set
+/// remains available for duplicate detection (RFC 9000 §13.2.3).
 pub fn Space::build_ack(self : Space, ack_delay : UInt64) -> @frame.Frame? {
-  match self.received.fields() {
-    Some((largest, first_range, pairs)) => {
-      self.ack_eliciting_pending = false
-      Some(Ack(largest~, delay=ack_delay, first_range~, ranges=pairs))
-    }
-    None => None
+  let ack = self.received.ack(ack_delay, max_bytes=48)
+  if ack is Some(_) {
+    self.ack_eliciting_pending = false
   }
+  ack
 }
 
 // QUIC short packet headers (RFC 9000 §17.3) — the 1-RTT header that carries every
@@ -624,6 +623,9 @@ pub extend Refused with Show::{to_string, output}
 ///|
 /// Encode a list of frames into a packet payload — their wire encodings concatenated.
 pub fn payload(frames : Array[@frame.Frame]) -> Bytes {
+  if frames.length() == 1 {
+    return @frame.encode(frames[0])
+  }
   let buf = Buffer()
   for frame in frames {
     buf.write_bytesview(@frame.encode(frame))

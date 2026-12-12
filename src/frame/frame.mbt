@@ -111,14 +111,13 @@ fn write_ack(
   first_range : UInt64,
   ranges : Array[(UInt64, UInt64)],
 ) -> Unit {
-  buf.write_bytesview(@quic.encode(largest)[:])
-  buf.write_bytesview(@quic.encode(delay)[:])
-  buf.write_bytesview(@quic.encode(ranges.length().to_uint64())[:])
-  buf.write_bytesview(@quic.encode(first_range)[:])
-  for r in ranges {
-    let (gap, len) = r
-    buf.write_bytesview(@quic.encode(gap)[:])
-    buf.write_bytesview(@quic.encode(len)[:])
+  @quic.write(buf, largest)
+  @quic.write(buf, delay)
+  @quic.write(buf, ranges.length().to_uint64())
+  @quic.write(buf, first_range)
+  for (gap, len) in ranges {
+    @quic.write(buf, gap)
+    @quic.write(buf, len)
   }
 }
 
@@ -142,10 +141,10 @@ pub fn encode(f : Frame) -> Bytes {
       // Always emit with the OFF and LEN bits set (0x0e) so the frame is
       // self-delimiting; the FIN bit rides the low bit.
       let type_byte = 0x0e | (if fin { 1 } else { 0 })
-      buf.write_bytesview(@quic.encode(type_byte.to_uint64())[:])
-      buf.write_bytesview(@quic.encode(id)[:])
-      buf.write_bytesview(@quic.encode(offset)[:])
-      buf.write_bytesview(@quic.encode(data.length().to_uint64())[:])
+      buf.write_byte(type_byte.to_byte())
+      @quic.write(buf, id)
+      @quic.write(buf, offset)
+      @quic.write(buf, data.length().to_uint64())
       buf.write_bytesview(data[:])
     }
     Datagram(data~) => {
@@ -782,14 +781,30 @@ pub fn Seen::largest(self : Seen) -> UInt64? {
 }
 
 ///|
-/// Whether packet number `pn` has been received.
-pub fn Seen::contains(self : Seen, pn : UInt64) -> Bool {
-  for run in self.runs {
-    if pn >= run.0 && pn <= run.1 {
-      return true
+/// First run ending at or after pn. A new high arrives on the fast path.
+fn Seen::lower_bound(self : Seen, pn : UInt64) -> Int32 {
+  let n = self.runs.length()
+  if n == 0 || self.runs[n - 1].1 < pn {
+    return n
+  }
+  let mut lo = 0
+  let mut hi = n - 1
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if self.runs[mid].1 < pn {
+      lo = mid + 1
+    } else {
+      hi = mid
     }
   }
-  false
+  lo
+}
+
+///|
+/// Whether packet number `pn` has been received.
+pub fn Seen::contains(self : Seen, pn : UInt64) -> Bool {
+  let i = self.lower_bound(pn)
+  i < self.runs.length() && self.runs[i].0 <= pn
 }
 
 ///|
@@ -802,8 +817,28 @@ pub fn Seen::ranges(self : Seen) -> Array[(UInt64, UInt64)] {
 /// Record that packet number `pn` arrived. Out-of-order and duplicate numbers are
 /// absorbed: the runs stay ascending and disjoint however they come in.
 pub fn Seen::add(self : Seen, pn : UInt64) -> Unit {
-  self.runs.push((pn, pn))
-  self.runs = coalesce(self.runs)
+  let i = self.lower_bound(pn)
+  let n = self.runs.length()
+  if i < n && self.runs[i].0 <= pn {
+    return
+  }
+  // pn falls in a gap. Only its immediate neighbours can change.
+  let left = i > 0 && pn - self.runs[i - 1].1 == 1UL
+  let right = i < n && self.runs[i].0 - pn == 1UL
+  if left && right {
+    self.runs[i - 1] = (self.runs[i - 1].0, self.runs[i].1)
+    self.runs.remove(i) |> ignore
+  } else if left {
+    self.runs[i - 1] = (self.runs[i - 1].0, pn)
+  } else if right {
+    self.runs[i] = (pn, self.runs[i].1)
+  } else if n == 0 {
+    self.runs = [(pn, pn)]
+  } else if i == n {
+    self.runs.push((pn, pn))
+  } else {
+    self.runs.insert(i, (pn, pn))
+  }
 }
 
 ///|
@@ -811,6 +846,28 @@ pub fn Seen::add(self : Seen, pn : UInt64) -> Unit {
 /// Range (how many contiguous packets below the largest are acked), and the descending
 /// `(Gap, ACK Range Length)` list. `None` when nothing has been received.
 pub fn Seen::fields(self : Seen) -> (UInt64, UInt64, Array[(UInt64, UInt64)])? {
+  self.ack_fields(0UL, None)
+}
+
+///|
+/// Build an ACK carrying the newest whole ranges that fit in `max_bytes`,
+/// including the type and all varints (RFC 9000 §13.2.3). Returns None if
+/// the set is empty or even the newest range would not fit. This leaves
+/// the full receive history available for duplicate detection.
+pub fn Seen::ack(self : Seen, delay : UInt64, max_bytes~ : Int32) -> Frame? {
+  guard self.ack_fields(delay, Some(max_bytes))
+    is Some((largest, first_range, ranges)) else {
+    return None
+  }
+  Some(Ack(largest~, delay~, first_range~, ranges~))
+}
+
+///|
+fn Seen::ack_fields(
+  self : Seen,
+  delay : UInt64,
+  limit : Int32?,
+) -> (UInt64, UInt64, Array[(UInt64, UInt64)])? {
   let n = self.runs.length()
   if n == 0 {
     return None
@@ -818,6 +875,14 @@ pub fn Seen::fields(self : Seen) -> (UInt64, UInt64, Array[(UInt64, UInt64)])? {
   let (top_lo, top_hi) = self.runs[n - 1]
   let largest = top_hi
   let first_range = top_hi - top_lo
+  // Account for the range count separately as it can grow in width.
+  let mut used = 1 +
+    @quic.size(largest) +
+    @quic.size(delay) +
+    @quic.size(first_range)
+  if limit is Some(cap) && used + 1 > cap {
+    return None
+  }
   let pairs : Array[(UInt64, UInt64)] = []
   // Walk down from the second-highest run, encoding each relative to the smallest of
   // the run above it.
@@ -827,6 +892,12 @@ pub fn Seen::fields(self : Seen) -> (UInt64, UInt64, Array[(UInt64, UInt64)])? {
     // Largest of this run = prev_smallest - Gap - 2  ->  Gap = prev_smallest - hi - 2.
     let gap = prev_smallest - hi - 2
     let length = hi - lo
+    if limit is Some(cap) {
+      used += @quic.size(gap) + @quic.size(length)
+      if used + @quic.size((pairs.length() + 1).to_uint64()) > cap {
+        break
+      }
+    }
     pairs.push((gap, length))
     prev_smallest = lo
   }
@@ -875,31 +946,6 @@ pub fn Frame::acked(self : Frame) -> Array[(UInt64, UInt64)] raise Refused {
       Seen::read(largest, first_range, ranges).ranges()
     _ => []
   }
-}
-
-///|
-/// Sort runs by low bound and merge any that overlap or sit next to each other
-/// (`lo <= hi_prev + 1`), yielding ascending, non-overlapping, non-adjacent runs.
-fn coalesce(runs : Array[(UInt64, UInt64)]) -> Array[(UInt64, UInt64)] {
-  let sorted = runs.copy()
-  sorted.sort_by((a, b) => a.0.compare(b.0))
-  let out : Array[(UInt64, UInt64)] = []
-  for run in sorted {
-    let (lo, hi) = run
-    if out.length() == 0 {
-      out.push((lo, hi))
-      continue
-    }
-    let (last_lo, last_hi) = out[out.length() - 1]
-    if lo <= last_hi + 1 {
-      if hi > last_hi {
-        out[out.length() - 1] = (last_lo, hi)
-      }
-    } else {
-      out.push((lo, hi))
-    }
-  }
-  out
 }
 
 ///|

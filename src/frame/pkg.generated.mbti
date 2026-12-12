@@ -66,6 +66,7 @@ pub fn Frame::to_repr(Self) -> @debug.Repr
 pub struct Seen {
   mut runs : Array[(UInt64, UInt64)]
 }
+pub fn Seen::ack(Self, UInt64, max_bytes~ : Int32) -> Frame?
 pub fn Seen::add(Self, UInt64) -> Unit
 pub fn Seen::contains(Self, UInt64) -> Bool
 pub fn Seen::fields(Self) -> (UInt64, UInt64, Array[(UInt64, UInt64)])?

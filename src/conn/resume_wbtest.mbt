@@ -90,6 +90,42 @@ test "0-RTT: a kept ticket's limits carry early data with no Config override at 
 }
 
 ///|
+test "0-RTT: a new session ticket preserves the ACK for a 1-RTT write in flight" {
+  let (store, kept) = kept_ticket()
+  let wall = WALL + 5L
+  let client = resumed_client(kept, store, wall)
+  let server = resuming_server()
+  client.write(0UL, b"early", fin=true)
+  for packet in client.poll_out(2000L) {
+    server.recv(packet, from, 2000L, wall~)
+  }
+  assert_eq(only_conn(server).read(0UL), b"early")
+  for packet in drain(server, 3000L) {
+    client.recv(packet, 3000L)
+  }
+  assert_true(client.early_accepted())
+  // The client's Finished lets the server issue a new ticket.
+  for packet in client.poll_out(4000L) {
+    server.recv(packet, from, 4000L, wall~)
+  }
+  // Cross the ticket with a new 1-RTT write, before its ACK can arrive.
+  client.write(4UL, b"later", fin=true)
+  let flight = client.poll_out(5000L)
+  assert_false(flight.is_empty())
+  for packet in drain(server, 5000L) {
+    client.recv(packet, 5000L)
+  }
+  for packet in flight {
+    server.recv(packet, from, 6000L, wall~)
+  }
+  assert_eq(only_conn(server).read(4UL), b"later")
+  for packet in drain(server, 7000L) {
+    client.recv(packet, 7000L)
+  }
+  assert_eq(client.buffered(4UL), 0UL)
+}
+
+///|
 test "0-RTT: Config's credit overrules the remembered one, in both directions" {
   let (store, kept) = kept_ticket()
   let wall = WALL + 5L

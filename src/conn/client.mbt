@@ -554,7 +554,12 @@ fn same_param(params : Array[Param], kind : Kind, want : Bytes) -> Bool {
 /// early keys have done their work; refused, and everything still in flight has to go again
 /// under the 1-RTT keys, which the send loop does once the contents are back in the queue.
 fn Client::settle_zero_rtt(self : Client) -> Unit {
-  guard self.zero_sent && self.tls.is_connected() && !self.zero_rejected else {
+  // Post-handshake tickets also call absorb. Once the early keys are gone,
+  // settling again would requeue unrelated 1-RTT writes and forget their ACKs.
+  guard self.zero_sent &&
+    self.zero_rtt_tx is Some(_) &&
+    self.tls.is_connected() &&
+    !self.zero_rejected else {
     return
   }
   if self.tls.early_accepted() {

@@ -148,7 +148,7 @@ fn[A] Session::on_path_proven(self : Session[A]) -> Unit {
   guard self.moved is Some(_) else { return }
   self.moved = None
   self.validated = true
-  self.sender.recovery.on_new_path()
+  self.sender.on_new_path()
 }
 
 ///|

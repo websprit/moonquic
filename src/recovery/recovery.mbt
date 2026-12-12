@@ -512,6 +512,8 @@ pub struct State {
   policy : Policy
   mut pto_count : Int32
   mut last_sent : Int64
+  priv mut reorder_packets : Int64
+  priv mut reorder_until : Int64
 }
 
 ///|
@@ -528,6 +530,8 @@ pub fn State::new(policy~ : Policy = policy, control? : &Control) -> State {
     policy,
     pto_count: 0,
     last_sent: -1L,
+    reorder_packets: policy.packets,
+    reorder_until: -1L,
   }
 }
 
@@ -537,7 +541,40 @@ pub fn State::new(policy~ : Policy = policy, control? : &Control) -> State {
 pub fn State::on_new_path(self : State) -> Unit {
   self.rtt.reset()
   self.control.on_new_path()
+  self.reorder_until = -1L
   self.pto_count = 0
+}
+
+///|
+/// A late ACK proved a packet declared lost was reordered (RFC 9002 §6.1.1).
+/// For 16 smoothed RTTs tolerate a similar gap, up to 16 packets. This
+/// feedback never removes bytes from flight or updates the RTT a second time.
+pub fn State::on_spurious_loss(self : State, pn : Int64, now : Int64) -> Unit {
+  let largest = self.flight.largest_acked()
+  guard pn >= 0L && pn < largest && self.rtt.sampled else { return }
+  let gap = largest - pn
+  let packets = if gap >= 16L { 16L } else { gap + 1L }
+  if packets > self.policy.packets &&
+    (now >= self.reorder_until || packets >= self.reorder_packets) {
+    self.reorder_packets = packets
+    self.reorder_until = now + 16L * self.rtt.smoothed()
+  }
+}
+
+///|
+/// Keep the policy threshold as a floor. Only after observed reordering
+/// allow for RTT variation, capped at a quarter of the smoothed RTT.
+fn State::loss_delay(self : State, now : Int64) -> Int64 {
+  let base = self.rtt.threshold(policy=self.policy)
+  guard now < self.reorder_until else { return base }
+  let srtt = self.rtt.smoothed()
+  let margin = 4L * self.rtt.variation()
+  let delay = srtt + (if margin < srtt / 4L { margin } else { srtt / 4L })
+  if delay > base {
+    delay
+  } else {
+    base
+  }
 }
 
 ///|
@@ -601,8 +638,12 @@ pub fn State::on_ack(
   }
   let lost = self.flight.lost(
     now,
-    packets=self.policy.packets,
-    time=self.rtt.threshold(policy=self.policy),
+    packets=if now < self.reorder_until {
+      self.reorder_packets
+    } else {
+      self.policy.packets
+    },
+    time=self.loss_delay(now),
   )
   if lost.length() > 0 {
     let mut earliest = lost[0].at
@@ -622,6 +663,7 @@ pub fn State::on_ack(
     if lost.length() >= 2 &&
       latest - earliest >
       self.rtt.pto(policy=self.policy) * self.policy.persistent {
+      self.reorder_until = -1L
       self.control.on_persistent()
     }
   }

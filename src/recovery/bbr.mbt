@@ -86,6 +86,7 @@ pub struct Bbr {
   mut full_bw_count : Int32
   mut cycle : Int32
   mut cycle_at : Int64
+  priv mut probe_loss : Bool
   mut probe_rtt_at : Int64
   /// Whether a round-trip sample arrived during the probe-RTT stay, which is what lets it end.
   mut probe_rtt_done : Bool
@@ -93,14 +94,22 @@ pub struct Bbr {
 }
 
 ///|
-/// A fresh BBR controller at RFC 9002 §7.2's initial window, in startup.
-pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
+fn bbr_initial_window(policy : Policy) -> Int64 {
   let two = 2L * policy.datagram
   let ten = 10L * policy.datagram
   let floor = if two > 14_720L { two } else { 14_720L }
-  let initial = if ten < floor { ten } else { floor }
+  if ten < floor {
+    ten
+  } else {
+    floor
+  }
+}
+
+///|
+/// A fresh BBR controller at RFC 9002 §7.2's initial window, in startup.
+pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
   {
-    window: initial,
+    window: bbr_initial_window(policy),
     in_flight: 0,
     btl_bw: 0.0,
     min_rtt: policy.initial_rtt,
@@ -113,6 +122,7 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     full_bw_count: 0,
     cycle: 0,
     cycle_at: 0,
+    probe_loss: false,
     probe_rtt_at: 0,
     probe_rtt_done: false,
     policy,
@@ -225,13 +235,13 @@ pub impl Control for Bbr with fn on_lost(self, size) {
 }
 
 ///|
-/// Loss can end startup once the first delivery sample gives drain a target.
-/// Until then a zero bandwidth estimate would cut the window to three datagrams.
+/// A single lost or reordered packet says little about available bandwidth.
+/// on_lost accounts for its bytes. Startup ends on a delivery plateau.
 pub impl Control for Bbr with fn on_congestion(self, at~, now~) {
   ignore(at)
   ignore(now)
-  if self.mode == Startup && self.btl_bw > 0.0 {
-    self.mode = Drain
+  if self.mode == ProbeBw && self.gain() > 1.0 {
+    self.probe_loss = true
   }
 }
 
@@ -242,6 +252,7 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.window = self.minimum()
   self.btl_bw = 0.0
   self.mode = ProbeRtt
+  self.probe_loss = false
   self.sample_at = -1L
   self.probe_rtt_done = false
 }
@@ -276,14 +287,16 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
   }
   let elapsed = now - self.sample_at
   if elapsed >= self.min_rtt && elapsed > 0L {
-    let rate = (self.delivered - self.sample_delivered).to_double() /
-      elapsed.to_double()
+    let bytes = self.delivered - self.sample_delivered
+    let rate = bytes.to_double() / elapsed.to_double()
     if rate > self.btl_bw {
       self.btl_bw = rate
     }
     self.sample_delivered = self.delivered
     self.sample_at = now
-    if self.mode == Startup {
+    // A small exchange that drained the flight cannot establish a plateau.
+    let sparse = self.in_flight == 0L && bytes < bbr_initial_window(self.policy)
+    if self.mode == Startup && !sparse {
       if self.btl_bw >= self.full_bw * 1.25 {
         self.full_bw = self.btl_bw
         self.full_bw_count = 0
@@ -302,6 +315,7 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
     self.mode != ProbeRtt &&
     now - self.min_rtt_at > 10_000_000L {
     self.mode = ProbeRtt
+    self.probe_loss = false
     self.probe_rtt_at = now
     self.probe_rtt_done = false
   }
@@ -315,12 +329,22 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
         self.cycle = 2
         self.cycle_at = now
       }
-    ProbeBw =>
-      // One round per position: the cycle walks 1.25, 0.75, then six rounds at 1.
-      if now - self.cycle_at >= self.min_rtt {
-        self.cycle = self.cycle + 1
+    ProbeBw => {
+      // Give an underfilled high-gain probe one extra RTT, unless it
+      // encountered loss. Stop yielding as soon as the pipe has drained.
+      let age = now - self.cycle_at
+      let gain = self.gain()
+      let bdp = self.bdp()
+      let hold = gain > 1.0 &&
+        !self.probe_loss &&
+        self.in_flight + size < bdp + bdp / 4L &&
+        age < 2L * self.min_rtt
+      if (age >= self.min_rtt && !hold) || (gain < 1.0 && self.in_flight <= bdp) {
+        self.cycle = (self.cycle + 1) % 8
         self.cycle_at = now
+        self.probe_loss = false
       }
+    }
     ProbeRtt =>
       // It ends when the stay is over and a sample has arrived; a path that says nothing keeps
       // the window small, which is the safe direction.
@@ -331,7 +355,17 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
         self.cycle_at = now
       }
   }
-  self.window = self.target()
+  let target = self.target()
+  if self.mode == Startup {
+    // Sparse control ACKs must not shrink the initial flight. A compressed
+    // ACK train can grow the window by at most the bytes it delivered.
+    if target > self.window {
+      let grown = self.window + size
+      self.window = if target < grown { target } else { grown }
+    }
+  } else {
+    self.window = target
+  }
 }
 
 ///|
@@ -359,16 +393,22 @@ pub impl Control for Bbr with fn on_rtt(self, sample~, now~) {
 }
 
 ///|
-/// What BBR would pace at: the bottleneck rate times the mode's gain, which is the rate the
-/// model has decided the path can carry. The window gain is a different number on purpose —
-/// pacing says how fast to send, the window says how much may be outstanding. Nothing is
-/// offered before the first delivery-rate sample, so the connection is unpaced until it knows
-/// something (RFC 9002 §7.7).
+/// Pace at the bottleneck rate times the mode's gain. During startup allow
+/// at least the initial flight per minimum RTT, even if the first samples
+/// came from small control packets. Until a sample arrives State uses its
+/// window-based fallback (RFC 9002 §7.7).
 pub impl Control for Bbr with fn pacing_rate(self) {
   if self.btl_bw <= 0.0 {
     None
   } else {
-    Some(self.btl_bw * self.gain())
+    let rate = self.btl_bw * self.gain()
+    if self.mode == Startup && self.min_rtt > 0L {
+      let initial = bbr_initial_window(self.policy).to_double() /
+        self.min_rtt.to_double()
+      Some(if rate > initial { rate } else { initial })
+    } else {
+      Some(rate)
+    }
   }
 }
 
@@ -407,6 +447,7 @@ pub impl Control for Bbr with fn on_new_path(self) {
   self.full_bw_count = fresh.full_bw_count
   self.cycle = fresh.cycle
   self.cycle_at = fresh.cycle_at
+  self.probe_loss = false
   self.probe_rtt_at = fresh.probe_rtt_at
   self.probe_rtt_done = fresh.probe_rtt_done
 }

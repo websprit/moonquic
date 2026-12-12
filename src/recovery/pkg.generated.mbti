@@ -31,6 +31,7 @@ pub struct Bbr {
   mut probe_rtt_at : Int64
   mut probe_rtt_done : Bool
   policy : Policy
+  // private fields
 }
 pub fn Bbr::bandwidth(Self) -> Double
 pub fn Bbr::bdp(Self) -> Int64
@@ -185,6 +186,7 @@ pub struct State {
   policy : Policy
   mut pto_count : Int32
   mut last_sent : Int64
+  // private fields
 }
 pub fn State::can_send(Self, Int64) -> Bool
 pub fn State::in_flight(Self) -> Int64
@@ -193,6 +195,7 @@ pub fn State::on_ack(Self, @frame.Frame, Int64, ack_delay~ : Int64) -> Array[Int
 pub fn State::on_new_path(Self) -> Unit
 pub fn State::on_pto(Self) -> Unit
 pub fn State::on_sent(Self, Int64, at~ : Int64, size~ : Int64) -> Unit
+pub fn State::on_spurious_loss(Self, Int64, Int64) -> Unit
 pub fn State::outstanding(Self) -> Array[Int64]
 pub fn State::pacing_rate(Self) -> Double
 pub fn State::pto(Self) -> Int64

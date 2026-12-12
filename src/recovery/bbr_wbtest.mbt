@@ -77,7 +77,7 @@ test "loss before the first delivery sample keeps the initial window across ACKs
 }
 
 ///|
-test "a loss does not halve a bbr window" {
+test "loss while delivery is rising does not end startup" {
   let cc = Bbr::new()
   cc.on_rtt(sample=1000L, now=0L)
   for k in 1..<=3 {
@@ -86,7 +86,10 @@ test "a loss does not halve a bbr window" {
   let before = cc.window()
   cc.on_congestion(at=3000L, now=3000L)
   assert_eq(cc.window(), before)
-  assert_eq(cc.mode(), Drain)
+  assert_eq(cc.mode(), Startup)
+  cc.on_ack_at(7200L, now=4000L)
+  assert_true(cc.window() > before)
+  assert_true(cc.window() <= before + 7200L)
 }
 
 ///|
@@ -285,4 +288,84 @@ test "pacing is the bandwidth times the pacing gain, which is not the window gai
   // bandwidth-delay product plus headroom.
   assert_true(rate > cc.bandwidth())
   assert_true(cc.window() > cc.bdp())
+}
+
+///|
+test "startup keeps its window and can pace an initial flight after sparse control traffic" {
+  let cc = Bbr::new()
+  let start = cc.window()
+  cc.on_rtt(sample=60_000L, now=0L)
+  cc.on_sent(100L)
+  cc.on_ack_at(100L, now=60_000L)
+  assert_eq(cc.window(), start)
+  guard cc.pacing_rate() is Some(rate) else { fail("no pacing rate") }
+  assert_true(rate >= start.to_double() / 60_000.0)
+}
+
+///|
+test "idle control exchanges cannot exhaust the startup growth rounds" {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=60_000L, now=0L)
+  for i in 1..<=6 {
+    cc.on_sent(120L)
+    cc.on_ack_at(120L, now=i.to_int64() * 60_000L)
+  }
+  assert_eq(cc.mode(), Startup)
+  assert_eq(cc.window(), 12_000L)
+}
+
+///|
+test "probe bandwidth yields after loss or two rounds and stops draining an empty pipe" {
+  for loss in [false, true] {
+    let cc = Bbr::new()
+    cc.on_rtt(sample=60_000L, now=0L)
+    cc.mode = ProbeBw
+    cc.btl_bw = 1.0
+    cc.on_sent(10_000L)
+    if loss {
+      cc.on_congestion(at=0L, now=40_000L)
+    }
+    cc.on_ack_at(1200L, now=60_000L)
+    if !loss {
+      assert_eq(cc.gain(), 1.25)
+      cc.on_ack_at(1200L, now=120_000L)
+    }
+    assert_eq(cc.gain(), 0.75)
+    cc.on_ack_at(1200L, now=cc.cycle_at + 1000L)
+    assert_eq(cc.gain(), 1.0)
+  }
+}
+
+///|
+test "a full probe needs no extension and persistent congestion clears probe loss" {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=60_000L, now=0L)
+  cc.mode = ProbeBw
+  cc.btl_bw = 1.0
+  cc.on_sent(75_000L)
+  cc.on_ack_at(1200L, now=60_000L)
+  assert_eq(cc.gain(), 0.75)
+  cc.cycle = 0
+  cc.on_congestion(at=60_000L, now=80_000L)
+  assert_true(cc.probe_loss)
+  cc.on_persistent()
+  assert_false(cc.probe_loss)
+  assert_eq(cc.window(), cc.minimum())
+}
+
+///|
+test "a spurious loss cannot shorten a custom threshold or follow a path change" {
+  let custom = Policy::new(time=1.5)
+  let s = State::new(policy=custom, control=Bbr::new(policy=custom))
+  s.on_sent(9L, at=0L, size=1200L)
+  let _ = s.on_ack(
+    Ack(largest=9UL, delay=0UL, first_range=0UL, ranges=[]),
+    60_000L,
+    ack_delay=0L,
+  )
+  s.on_spurious_loss(0L, 61_000L)
+  assert_true(s.reorder_until > 61_000L)
+  assert_eq(s.loss_delay(61_000L), 90_000L)
+  s.on_new_path()
+  assert_eq(s.reorder_until, -1L)
 }

@@ -81,6 +81,24 @@ priv struct Carried {
 }
 
 ///|
+fn Carried::pending(self : Carried) -> Bool {
+  self.chunks.any(c => !(c.state is Settled)) ||
+  self.control.any(c => !(c.state is Settled))
+}
+
+///|
+/// A packet declared lost is out of flight. Keep just its shared frame
+/// receipts briefly so reordering can still cancel a redundant transmission.
+priv struct LateReceipt {
+  pn : Int64
+  expires : Int64
+  carried : Carried
+}
+
+///|
+let max_late_receipts : Int32 = 64
+
+///|
 /// A connection's send state for one packet-number space.
 pub struct Sender {
   sched : @stream.Scheduler
@@ -89,6 +107,8 @@ pub struct Sender {
   priv held : Map[UInt64, Held]
   priv control : Array[Reliable[@frame.Frame]]
   priv in_packet : Map[Int64, Carried]
+  priv late : Array[LateReceipt]
+  priv mut late_from : Int64
   priv retransmit : Array[Reliable[@stream.Chunk]]
   /// Datagrams queued for the next 1-RTT packet. They are never re-queued: RFC 9221 makes
   /// them unreliable, so a lost one is simply lost.
@@ -132,6 +152,8 @@ pub fn Sender::new(
     held: Map([]),
     control: [],
     in_packet: Map([]),
+    late: [],
+    late_from: 0L,
     retransmit: [],
     datagrams: [],
     datagram_max: 0UL,
@@ -372,6 +394,9 @@ pub fn Sender::poll_send(
   self.pacer.spend(now, size.to_int64())
   let pn = self.next_pn
   self.next_pn = self.next_pn + 1L
+  if zero {
+    self.late_from = self.next_pn
+  }
   self.recovery.on_sent(pn, at=now, size=size.to_int64())
   self.in_packet[pn] = carried
   Some((pn, frames))
@@ -383,10 +408,21 @@ pub fn Sender::poll_send(
 /// The congestion state is left alone; those packets come out of flight when they are declared
 /// lost, so the window is not opened twice.
 pub fn Sender::requeue_all(self : Sender) -> Unit {
+  self.late.clear()
+  self.late_from = self.next_pn
   for pn in self.in_packet.keys().collect() {
     self.requeue(pn)
   }
   self.probes = 0
+}
+
+///|
+/// Keep outstanding packets in flight across migration. Only packets sent
+/// on the new path may create late receipts, even before the first ACK.
+fn Sender::on_new_path(self : Sender) -> Unit {
+  self.late.clear()
+  self.late_from = self.next_pn
+  self.recovery.on_new_path()
 }
 
 ///|
@@ -411,10 +447,8 @@ fn Sender::requeue(self : Sender, pn : Int64, probe~ : Bool = false) -> Unit {
 }
 
 ///|
-/// Packet `pn` arrived: what it carried need not be held any longer.
-fn Sender::settle(self : Sender, pn : Int64) -> Unit {
-  guard self.in_packet.get(pn) is Some(carried) else { return }
-  self.in_packet.remove(pn)
+/// Any acknowledged copy settles these frames, independently of flight accounting.
+fn Sender::settle(self : Sender, carried : Carried) -> Unit {
   for frame in carried.control {
     frame.state = Settled
   }
@@ -468,14 +502,48 @@ pub fn Sender::on_ack(
     self.probes = 0
   }
   self.pacer.set_rate(self.recovery.pacing_rate())
-  for pn in lost {
-    self.requeue(pn)
-  }
   let acked = frame.acked()
-  for pn in self.in_packet.keys().collect() {
+  let covers = fn(pn : Int64) -> Bool {
     let number = pn.reinterpret_as_uint64()
-    if acked.iter().any(r => number >= r.0 && number <= r.1) {
-      self.settle(pn)
+    acked.any(r => number >= r.0 && number <= r.1)
+  }
+  self.in_packet.retain((pn, carried) => {
+    if covers(pn) {
+      self.settle(carried)
+      false
+    } else {
+      true
+    }
+  })
+  if !self.late.is_empty() {
+    // Settle first. A single ACK can invalidate several receipts for
+    // the same frames, including earlier entries in this array.
+    for receipt in self.late {
+      if now < receipt.expires &&
+        covers(receipt.pn) &&
+        receipt.carried.pending() {
+        if self.congestion is Bbr {
+          self.recovery.on_spurious_loss(receipt.pn, now)
+        }
+        self.settle(receipt.carried)
+      }
+    }
+    self.late.retain(r => now < r.expires && r.carried.pending())
+  }
+  if !lost.is_empty() {
+    // Two base PTOs, capped at two seconds even on a stalled path.
+    let pto = self.recovery.pto()
+    let expires = now + (if pto > 1_000_000L { 2_000_000L } else { 2L * pto })
+    for pn in lost {
+      if pn >= self.late_from &&
+        self.in_packet.get(pn) is Some(carried) &&
+        carried.pending() {
+        if self.late.length() >= max_late_receipts {
+          self.late.remove(0) |> ignore
+        }
+        self.late.push({ pn, expires, carried, })
+      }
+      self.requeue(pn)
     }
   }
 }
@@ -489,6 +557,9 @@ pub fn Sender::on_ack(
 /// alone will not do. Unlike loss detection, this neither declares packets lost nor reduces the
 /// congestion window. Returns whether a probe was armed.
 pub fn Sender::on_pto_timeout(self : Sender, now : Int64) -> Bool {
+  if !self.late.is_empty() {
+    self.late.retain(receipt => now < receipt.expires)
+  }
   guard self.recovery.pto_deadline() is Some(deadline) else { return false }
   guard now >= deadline else { return false }
   let out = self.recovery.outstanding()

@@ -73,11 +73,12 @@ pub struct Bbr {
   mut btl_bw : Double
   /// The smallest round trip seen, in microseconds; the initial RTT until one arrives.
   mut min_rtt : Int64
-  /// When `min_rtt` last improved, for the ten-second probe-RTT trigger.
+  /// When `min_rtt` last improved or was refreshed by a completed probe, -1 until sampled.
   mut min_rtt_at : Int64
   mut mode : Mode
   /// Bytes acknowledged in total, the numerator of a delivery-rate sample.
   mut delivered : Int64
+  /// The start of the delivery interval, -1 before the first timed ACK or RTT sample.
   mut sample_at : Int64
   mut sample_delivered : Int64
   /// The bandwidth at the last startup round that still rose, and how many rounds since.
@@ -103,10 +104,10 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     in_flight: 0,
     btl_bw: 0.0,
     min_rtt: policy.initial_rtt,
-    min_rtt_at: 0,
+    min_rtt_at: -1,
     mode: Startup,
     delivered: 0,
-    sample_at: 0,
+    sample_at: -1,
     sample_delivered: 0,
     full_bw: 0.0,
     full_bw_count: 0,
@@ -166,6 +167,10 @@ pub fn Bbr::bdp(self : Bbr) -> Int64 {
 /// what tells BBR from NewReno. While the round trip is being sampled the window is held at
 /// four datagrams whatever the model says, so the queue the last cycle built can drain.
 pub fn Bbr::target(self : Bbr) -> Int64 {
+  // The initial window stands until a complete delivery interval gives a usable rate.
+  if self.mode == Startup && self.btl_bw == 0.0 {
+    return self.window
+  }
   if self.mode == ProbeRtt {
     let floor = self.minimum()
     let window = probe_rtt_datagrams * self.policy.datagram
@@ -237,20 +242,38 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.window = self.minimum()
   self.btl_bw = 0.0
   self.mode = ProbeRtt
-  self.probe_rtt_at = 0L
+  self.sample_at = -1L
   self.probe_rtt_done = false
+}
+
+///|
+/// The first timed ACK or RTT starts a delivery interval. Persistent congestion also
+/// starts a probe, but its callback has no clock, so time that probe from here too.
+fn Bbr::start_sampling(self : Bbr, now : Int64) -> Unit {
+  self.sample_at = now
+  self.sample_delivered = self.delivered
+  if self.mode == ProbeRtt {
+    self.probe_rtt_at = now
+  }
 }
 
 ///|
 /// An acknowledgement at a known time: out of flight, into the delivery-rate sample, and the
 /// window recomputed from the model.
 pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
+  // A duplicate ACK cannot complete a delivery round.
+  if size == 0L {
+    return
+  }
   self.in_flight = if self.in_flight > size {
     self.in_flight - size
   } else {
     0L
   }
   self.delivered = self.delivered + size
+  if self.sample_at < 0L {
+    self.start_sampling(now)
+  }
   let elapsed = now - self.sample_at
   if elapsed >= self.min_rtt && elapsed > 0L {
     let rate = (self.delivered - self.sample_delivered).to_double() /
@@ -275,6 +298,7 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
   // ProbeRTT: ten seconds without a fresher round-trip minimum means the path's queue has
   // grown into every sample, so the window drops and waits for a clean one (§4.4).
   if self.btl_bw > 0.0 &&
+    self.min_rtt_at >= 0L &&
     self.mode != ProbeRtt &&
     now - self.min_rtt_at > 10_000_000L {
     self.mode = ProbeRtt
@@ -301,6 +325,7 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
       // It ends when the stay is over and a sample has arrived; a path that says nothing keeps
       // the window small, which is the safe direction.
       if now - self.probe_rtt_at >= probe_rtt_period && self.probe_rtt_done {
+        self.min_rtt_at = now
         self.mode = ProbeBw
         self.cycle = 2
         self.cycle_at = now
@@ -313,7 +338,16 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
 /// A round-trip sample: keep the smallest, and note when it was taken so probe-RTT knows how
 /// long the path has gone without a fresher one.
 pub impl Control for Bbr with fn on_rtt(self, sample~, now~) {
-  if sample > 0L && sample < self.min_rtt {
+  if sample <= 0L {
+    return
+  }
+  if self.sample_at < 0L {
+    self.start_sampling(now)
+  }
+  // The old minimum may no longer be reachable after the path changes. Start a fresh
+  // minimum with the first sample of this probe and keep the smallest during the stay.
+  let first_probe_sample = self.mode == ProbeRtt && !self.probe_rtt_done
+  if self.min_rtt_at < 0L || first_probe_sample || sample < self.min_rtt {
     self.min_rtt = sample
     self.min_rtt_at = now
     if self.mode == ProbeRtt {

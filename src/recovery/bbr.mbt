@@ -84,6 +84,10 @@ pub struct Bbr {
   /// The bandwidth at the last startup round that still rose, and how many rounds since.
   mut full_bw : Double
   mut full_bw_count : Int32
+  // Send time of the newest RTT-producing packet and the last Startup
+  // decision, in the same monotonic clock as the delivery samples.
+  priv mut latest_ack_sent_at : Int64
+  priv mut startup_round_at : Int64
   mut cycle : Int32
   mut cycle_at : Int64
   priv mut probe_loss : Bool
@@ -124,6 +128,8 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     sample_delivered: 0,
     full_bw: 0.0,
     full_bw_count: 0,
+    latest_ack_sent_at: -1,
+    startup_round_at: -1,
     cycle: 0,
     cycle_at: 0,
     probe_loss: false,
@@ -270,6 +276,8 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.btl_bw = 0.0
   self.full_bw = 0.0
   self.full_bw_count = 0
+  self.latest_ack_sent_at = -1L
+  self.startup_round_at = -1L
   self.mode = ProbeRtt
   self.probe_loss = false
   self.lost_bytes = 0L
@@ -371,7 +379,13 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
       if self.btl_bw >= self.full_bw * 1.25 {
         self.full_bw = self.btl_bw
         self.full_bw_count = 0
-      } else {
+        self.startup_round_at = now
+      } else if self.latest_ack_sent_at < 0L ||
+        self.latest_ack_sent_at > self.startup_round_at {
+        // As in MsQuic, only a new flight can prove a plateau. A train
+        // of delayed ACKs can span several minimum RTTs. Controls driven
+        // without packet RTT feedback retain the timed fallback.
+        self.startup_round_at = now
         self.full_bw_count = self.full_bw_count + 1
         if self.full_bw_count >= 3 {
           self.mode = Drain
@@ -426,6 +440,7 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
           self.mode = Startup
           self.resume_startup = false
           self.full_bw_count = 0
+          self.startup_round_at = now
           self.start_sampling(now)
         } else {
           self.mode = ProbeBw
@@ -466,6 +481,13 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
 pub impl Control for Bbr with fn on_rtt(self, sample~, now~) {
   if sample <= 0L {
     return
+  }
+  // State supplies the raw (unadjusted) RTT of the largest newly
+  // acknowledged packet immediately after on_ack_at.
+  if self.mode == Startup &&
+    self.delivered > 0L &&
+    now - sample > self.latest_ack_sent_at {
+    self.latest_ack_sent_at = now - sample
   }
   if sample > self.min_rtt + self.min_rtt / 2L {
     self.recovery_rate = 0.0
@@ -548,6 +570,8 @@ pub impl Control for Bbr with fn on_new_path(self) {
   self.sample_delivered = fresh.sample_delivered
   self.full_bw = fresh.full_bw
   self.full_bw_count = fresh.full_bw_count
+  self.latest_ack_sent_at = fresh.latest_ack_sent_at
+  self.startup_round_at = fresh.startup_round_at
   self.cycle = fresh.cycle
   self.cycle_at = fresh.cycle_at
   self.lost_bytes = 0L

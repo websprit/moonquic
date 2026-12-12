@@ -150,3 +150,25 @@ test "ProbeRTT interrupted an active first flight before full bandwidth was foun
   assert_true(cc.window() <= 6000L)
   assert_true(cc.pacing_rate().unwrap() > 0.5)
 }
+
+///|
+test "reordered ACKs from the same flight cannot exhaust Startup" {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=50_000L, now=0L)
+  cc.on_sent(12_000L)
+  for k in 1..<=4 {
+    let now = k.to_int64() * 50_000L
+    cc.on_ack_at(1200L, now~)
+    cc.on_rtt(sample=now - k.to_int64(), now~)
+  }
+  assert_eq(cc.mode(), Startup)
+  assert_eq(cc.full_bw_count, 0)
+  // Acknowledgements of later flights still close three steady rounds.
+  for k in 5..<=12 {
+    let now = k.to_int64() * 50_000L
+    cc.on_sent(1200L)
+    cc.on_ack_at(1200L, now~)
+    cc.on_rtt(sample=50_000L, now~)
+  }
+  assert_eq(cc.mode(), Drain)
+}

@@ -268,3 +268,81 @@ test "the probe declines wrong-address duplicates, off-path PINGs and concurrent
   let (response_frames, _) = recv_long(response, client.initial_rx).unwrap()
   assert_false(response_frames.any(f => f is Crypto(..)))
 }
+
+///|
+test "a repeated ClientHello can repair the next lost Initial flight once per PTO" {
+  let server = new_server()
+  let client = make_client()
+  let hello = client.poll_out(1_000L)
+  for d in hello {
+    server.recv(d, from, 1_000L)
+  }
+  let _ = drain(server, 1_000L)
+  let conn = only_conn(server)
+  for backoff in 0..<4 {
+    let sent = conn.initial_out.last_sent
+    let due = conn.initial_out.deadline
+    for gap in [100_000L, 250_000L] {
+      let now = sent + gap
+      server.recv(repeat_hello(client, hello[0]), from, now)
+      let reply = assert_only(drain(server, now))
+      let (frames, _) = recv_long(reply, client.initial_rx).unwrap()
+      assert_true(frames.any(f => f is Ack(..)))
+      assert_eq(
+        frames.any(f => f is Crypto(..)),
+        gap == 100_000L && backoff < 3,
+      )
+      assert_eq(conn.initial_out.deadline, due)
+      assert_true(conn.tx <= conn.rx * amplification)
+    }
+    server.tick(due)
+    let (_, retry) = split_flight(drain(server, due))
+    assert_false(retry.is_empty())
+  }
+  assert_eq(conn.initial_out.probes, 3)
+}
+
+///|
+test "a Handshake waiting for ServerHello keys cannot inflate the first SETTINGS PTO" {
+  for delayed in [true, false] {
+    let server = new_server()
+    let client = make_client()
+    for d in client.poll_out(1_000L) {
+      server.recv(d, from, 1_000L)
+    }
+    let (original, _) = split_flight(drain(server, 1_000L))
+    let conn = only_conn(server)
+    let due = conn.initial_out.deadline
+    let initial_pto = conn.sender.recovery.pto()
+    server.tick(due)
+    let (retry, initial) = split_flight(drain(server, due))
+    for d in initial {
+      client.recv(d, due + 30_000L)
+    }
+    let chosen = if delayed { original } else { retry }
+    for d in chosen {
+      client.recv(d, due + 30_000L)
+    }
+    let (responses, _) = split_flight(client.poll_out(due + 30_000L))
+    let now = due + 60_000L
+    for d in responses {
+      server.recv(d, from, now)
+    }
+    assert_true(conn.take_events().contains(Connected))
+    assert_true(conn.crypto_rtt.sampled())
+    let expected_pto = if delayed {
+      initial_pto
+    } else {
+      180_000L + conn.cfg.max_ack_delay
+    }
+    let id = conn.open_uni()
+    conn.write(id, b"settings", fin=true)
+    let _ = drain(server, now)
+    assert_eq(conn.sender.recovery.pto_deadline(), Some(now + expected_pto))
+    server.tick(now + expected_pto)
+    for d in drain(server, now + expected_pto) {
+      client.recv(d, now + expected_pto + 30_000L)
+    }
+    assert_eq(client.read(id), b"settings")
+  }
+}

@@ -181,13 +181,18 @@ fn[A] Session::on_crypto_ack(
   now : Int64,
 ) -> Unit raise {
   let box = self.outbox(level)
+  let retried = box.backoff > 0
   guard box.on_ack(frame, largest) is Some(sent) && now > sent else { return }
   self.crypto_rtt.sample(now - sent, ack_delay=0L)
   // The first 1-RTT SETTINGS may be the only application data in flight.
   // Seed its timer from a Handshake-key ACK, never an Initial ACK. Keep
   // any estimate the application sender has already learned on its own.
   let app_rtt = self.sender.recovery.rtt()
-  if level == Handshake && self.validated && !app_rtt.sampled() {
+  // An old Handshake packet may have waited at the client for the
+  // retransmitted ServerHello to unlock it. Keep that sample in CRYPTO
+  // recovery, but do not seed the first application PTO from it.
+  let older_copy = retried && sent < box.last_sent
+  if level == Handshake && self.validated && !older_copy && !app_rtt.sampled() {
     app_rtt.sample(now - sent, ack_delay=0L)
   }
   let pto = self.crypto_pto()
@@ -230,12 +235,13 @@ fn[A] Session::request_crypto_probe(
     return
   }
   if !ping {
-    // Only the first, exact retransmission of previously accepted
-    // ClientHello bytes can trigger a probe without a PING.
+    // After losing a ServerHello the client can still be repeating its
+    // ClientHello. Permit one matching prompt per flight through the
+    // first two PTOs. An early copy never advances last_sent.
     guard level == Initial &&
       !self.crypto_rtt.sampled() &&
-      box.backoff == 0 &&
-      box.probes == 0 else {
+      box.backoff <= 2 &&
+      (box.probes == 0 || box.last_probe < box.last_sent) else {
       return
     }
     let hello = self.first_flight.to_bytes()
@@ -631,7 +637,8 @@ fn[A] Session::overhead(self : Session[A], level : Level) -> Int32 {
 
 ///|
 /// A fragment ACK might have been lost along with the missing fragment.
-/// After a full initial PTO of silence, check reachability once, carrying
+/// Delay by a quarter PTO so the ACK for this Initial does not inflate
+/// the peer’s first RTT sample by an entire PTO. Check once, carrying
 /// fresh ACK ranges. No timer is rearmed and no CRYPTO is outstanding.
 fn[A] Session::hello_feedback(
   self : Session[A],
@@ -643,7 +650,7 @@ fn[A] Session::hello_feedback(
   match p.feedback {
     Acknowledge if !frames.is_empty() =>
       p.feedback = if self.can_send(self.cfg.max_datagram.to_int()) {
-        Wait(now + self.crypto_pto())
+        Wait(now + self.crypto_pto() / 4L)
       } else {
         Done
       }

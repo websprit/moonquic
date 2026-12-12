@@ -56,10 +56,13 @@ test "one delayed Initial PING with fresh ACK ranges can recover either ClientHe
     let (server, client, packet) = lost_fragment_ack(outer~)
     let conn = only_conn(server)
     let (_, received) = recv_long(packet, client.initial_tx).unwrap()
-    server.tick(695_999L)
-    assert_eq(drain(server, 695_999L), [])
-    server.tick(696_000L)
-    let probe = assert_only(drain(server, 696_000L))
+    // A full PTO can become the first measured RTT at the peer when
+    // the original ACK was lost. Send before its first retransmission.
+    let due = 30_000L + 166_500L
+    server.tick(due - 1L)
+    assert_eq(drain(server, due - 1L), [])
+    server.tick(due)
+    let probe = assert_only(drain(server, due))
     assert_true(probe.length() >= 1200 && probe.length() <= 1280)
     let (header, _) = @packet.read_header(probe).unwrap()
     assert_eq(header.scid, conn.cid())
@@ -69,7 +72,7 @@ test "one delayed Initial PING with fresh ACK ranges can recover either ClientHe
       frames.any(f => {
         f is Ack(largest~, delay~, ..) &&
         largest == received.reinterpret_as_uint64() &&
-        delay == 83_250UL
+        delay == 20_812UL
       }),
     )
     assert_true(frames.contains(Ping))
@@ -77,15 +80,15 @@ test "one delayed Initial PING with fresh ACK ranges can recover either ClientHe
     assert_true(conn.tx <= amplification * conn.rx)
     assert_true(conn.initial_out.flight.is_empty())
     assert_eq(conn.initial_out.backoff, 0)
-    client.recv(probe, 726_000L)
+    client.recv(probe, due + 30_000L)
     assert_eq(client.server_cid(), conn.cid())
     // Supply exactly the missing range, then complete a real TLS handshake.
-    server.recv(split_hello_packet(client, !outer), from, 756_000L)
-    for d in drain(server, 756_000L) {
-      client.recv(d, 786_000L)
+    server.recv(split_hello_packet(client, !outer), from, due + 60_000L)
+    for d in drain(server, due + 60_000L) {
+      client.recv(d, due + 90_000L)
     }
-    for d in client.poll_out(786_000L) {
-      server.recv(d, from, 816_000L)
+    for d in client.poll_out(due + 90_000L) {
+      server.recv(d, from, due + 120_000L)
     }
     assert_true(client.is_connected())
     assert_eq(conn.take_events(), [Connected])
@@ -95,12 +98,12 @@ test "one delayed Initial PING with fresh ACK ranges can recover either ClientHe
 ///|
 test "only one gap probe even after another copy of the same CRYPTO" {
   let (server, client, _) = lost_fragment_ack()
-  server.recv(split_hello_packet(client, true), from, 334_000L)
-  let _ = assert_only(drain(server, 334_000L))
-  server.tick(696_000L)
-  assert_eq(drain(server, 696_000L), [])
-  server.tick(1_000_000L)
-  let response = assert_only(drain(server, 1_000_000L))
+  server.recv(split_hello_packet(client, true), from, 134_000L)
+  let _ = assert_only(drain(server, 134_000L))
+  server.tick(196_500L)
+  assert_eq(drain(server, 196_500L), [])
+  server.tick(300_500L)
+  let response = assert_only(drain(server, 300_500L))
   let (frames, _) = recv_long(response, client.initial_rx).unwrap()
   assert_true(frames.contains(Ping))
   assert_true(frames.any(f => f is Ack(largest=3UL, first_range=1UL, ..)))
@@ -154,9 +157,9 @@ test "the gap deadline is set by sending an ACK and canceled by the missing byte
   server.tick(696_000L)
   let ack = assert_only(drain(server, 696_000L))
   assert_false(recv_long(ack, client.initial_rx).unwrap().0.contains(Ping))
-  server.tick(1_362_000L)
-  server.recv(split_hello_packet(client, true), from, 1_362_000L)
-  let (_, initial) = split_flight(drain(server, 1_362_000L))
+  server.tick(862_500L)
+  server.recv(split_hello_packet(client, true), from, 862_500L)
+  let (_, initial) = split_flight(drain(server, 862_500L))
   assert_true(!initial.is_empty())
   for d in initial {
     let (frames, _) = recv_long(d, client.initial_rx).unwrap()

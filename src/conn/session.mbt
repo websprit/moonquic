@@ -496,11 +496,23 @@ pub fn[A] Session::install_app_keys(
   server_secret : Bytes,
 ) -> Unit {
   self.app_rx = Some(
-    @crypto.Keys::of(client_secret[:], suite=self.suite, version=self.constants),
+    prepare_app_keys(
+      @crypto.Keys::of(
+        client_secret[:],
+        suite=self.suite,
+        version=self.constants,
+      ),
+    ),
   )
   self.app_rx_secret = client_secret
   self.app_tx = Some(
-    @crypto.Keys::of(server_secret[:], suite=self.suite, version=self.constants),
+    prepare_app_keys(
+      @crypto.Keys::of(
+        server_secret[:],
+        suite=self.suite,
+        version=self.constants,
+      ),
+    ),
   )
   self.app_tx_secret = server_secret
 }

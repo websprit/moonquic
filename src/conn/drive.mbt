@@ -525,7 +525,7 @@ fn roll(
   version~ : @crypto.Version = @crypto.version,
 ) -> (Bytes, @crypto.Keys) {
   let (next, rolled) = @crypto.next(secret[:], suite~, version~)
-  (next, { ..rolled, hp: keys.hp, })
+  (next, prepare_app_keys({ ..rolled, hp: keys.hp, }))
 }
 
 ///|

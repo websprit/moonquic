@@ -381,8 +381,8 @@ fn Client::absorb(self : Client) -> Unit {
             self.hs_rx = Some(rx)
           }
           Application => {
-            self.app_tx = Some(tx)
-            self.app_rx = Some(rx)
+            self.app_tx = Some(prepare_app_keys(tx))
+            self.app_rx = Some(prepare_app_keys(rx))
             self.app_tx_secret = client
             self.app_rx_secret = server
           }

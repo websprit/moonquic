@@ -369,3 +369,45 @@ test "a spurious loss cannot shorten a custom threshold or follow a path change"
   s.on_new_path()
   assert_eq(s.reorder_until, -1L)
 }
+
+///|
+test "the first burst after a quiet setup refreshes an expired minimum without probing" {
+  let cc = Bbr::new()
+  let s = State::new(control=cc)
+  for i in 0..<=1 {
+    let t = i.to_int64() * 60_000L
+    s.on_sent(i.to_int64(), at=t, size=100L)
+    let _ = s.on_ack(
+      Ack(largest=i.to_uint64(), delay=0UL, first_range=0UL, ranges=[]),
+      t + 60_000L,
+      ack_delay=0L,
+    )
+  }
+  // The publisher waited for subscribers, leaving nothing in flight.
+  let rate = cc.bandwidth()
+  for pn in 2..<=11 {
+    s.on_sent(pn.to_int64(), at=12_000_000L, size=1200L)
+  }
+  let _ = s.on_ack(
+    Ack(largest=6UL, delay=0UL, first_range=4UL, ranges=[]),
+    12_070_000L,
+    ack_delay=0L,
+  )
+  assert_eq(cc.mode(), Startup)
+  assert_eq(cc.window(), 12_000L)
+  assert_eq(cc.min_rtt(), 70_000L)
+  assert_eq(cc.bandwidth(), rate)
+  assert_eq(cc.full_bw_count, 0)
+  assert_eq(cc.in_flight(), 6000L)
+}
+
+///|
+test "an expired minimum with continuous flight still triggers ProbeRTT" {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=60_000L, now=0L)
+  cc.on_sent(12_000L)
+  cc.on_ack_at(1200L, now=60_000L)
+  cc.on_sent(1200L)
+  cc.on_ack_at(1200L, now=12_000_000L)
+  assert_eq(cc.mode(), ProbeRtt)
+}

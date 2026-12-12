@@ -87,6 +87,7 @@ pub struct Bbr {
   mut cycle : Int32
   mut cycle_at : Int64
   priv mut probe_loss : Bool
+  priv mut resumed : Bool
   mut probe_rtt_at : Int64
   /// Whether a round-trip sample arrived during the probe-RTT stay, which is what lets it end.
   mut probe_rtt_done : Bool
@@ -123,6 +124,7 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     cycle: 0,
     cycle_at: 0,
     probe_loss: false,
+    resumed: false,
     probe_rtt_at: 0,
     probe_rtt_done: false,
     policy,
@@ -213,11 +215,17 @@ pub impl Control for Bbr with fn in_flight(self) {
 
 ///|
 pub impl Control for Bbr with fn on_sent(self, size) {
+  if self.in_flight == 0L && size > 0L {
+    self.resumed = true
+  }
   self.in_flight = self.in_flight + size
 }
 
 ///|
 pub impl Control for Bbr with fn on_ack(self, size) {
+  if size > 0L {
+    self.resumed = false
+  }
   self.in_flight = if self.in_flight > size {
     self.in_flight - size
   } else {
@@ -253,6 +261,7 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.btl_bw = 0.0
   self.mode = ProbeRtt
   self.probe_loss = false
+  self.resumed = false
   self.sample_at = -1L
   self.probe_rtt_done = false
 }
@@ -282,6 +291,18 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
     0L
   }
   self.delivered = self.delivered + size
+  // A drained path already provided the quiet period ProbeRTT seeks.
+  // Restart the delivery interval and let the next RTT sample refresh the
+  // minimum. Counting idle time as delivery can stall the first media burst.
+  if self.resumed &&
+    self.mode != ProbeRtt &&
+    self.min_rtt_at >= 0L &&
+    now - self.min_rtt_at > 10_000_000L &&
+    now - self.sample_at > 2L * self.min_rtt {
+    self.min_rtt_at = -1L
+    self.sample_at = -1L
+  }
+  self.resumed = false
   if self.sample_at < 0L {
     self.start_sampling(now)
   }
@@ -448,6 +469,7 @@ pub impl Control for Bbr with fn on_new_path(self) {
   self.cycle = fresh.cycle
   self.cycle_at = fresh.cycle_at
   self.probe_loss = false
+  self.resumed = false
   self.probe_rtt_at = fresh.probe_rtt_at
   self.probe_rtt_done = fresh.probe_rtt_done
 }

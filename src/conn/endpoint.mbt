@@ -10,6 +10,7 @@ pub struct Endpoint[A] {
   cfg : Config
   /// Each connection starts a fresh controller of this kind.
   congestion : Congestion
+  priv app_cipher : ((@crypto.Keys) -> @crypto.Suite?)?
   priv tls : @tls.Server?
   priv rand : (Int32) -> Bytes
   priv issue : () -> Bytes
@@ -42,6 +43,7 @@ pub fn[A] Endpoint::new(
     cfg,
     congestion,
     tls: None,
+    app_cipher: None,
     rand: n => Bytes::make(n, 0),
     issue: () => Bytes::make(cid_size, 0),
     aliases: Map([]),
@@ -60,6 +62,11 @@ pub fn[A] Endpoint::new(
 /// protocols, and `rand` is the source of its handshake randomness.
 /// `congestion` defaults to NewReno and applies to every connection this server opens.
 ///
+/// `app_cipher` may supply equivalent AEAD and header protection implementations for
+/// a negotiated 1-RTT key. Called once per direction and key phase, including candidate
+/// key updates. Return None to keep the built-in implementation. No TLS or Initial keys
+/// are passed to this hook.
+///
 /// `cid` makes the connection ids this server issues, `cid_size` bytes each; by default they are
 /// drawn from `rand`. A server behind something that routes datagrams by connection id (several
 /// processes on one port, or a load balancer in the manner of QUIC-LB) puts its own number in
@@ -68,6 +75,7 @@ pub fn[A] Endpoint::server(
   cfg : Config,
   tls : @tls.Server,
   rand~ : (Int32) -> Bytes,
+  app_cipher? : (@crypto.Keys) -> @crypto.Suite?,
   cid? : () -> Bytes,
   address? : (A) -> Bytes,
   congestion~ : Congestion = NewReno,
@@ -77,6 +85,7 @@ pub fn[A] Endpoint::server(
     cfg,
     congestion,
     tls: Some(tls),
+    app_cipher,
     rand,
     issue: match cid {
       Some(f) => f
@@ -171,6 +180,7 @@ fn[A] Endpoint::open(
         original~,
         initial=h.dcid,
         pending?=deferred,
+        app_cipher?=self.app_cipher,
         version=h.version,
       )
       self.conns[cid] = c

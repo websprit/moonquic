@@ -167,8 +167,10 @@ pub struct Scheduler {
   mut cursor : Int32
   frame : UInt64
   opened : @set.Set[UInt64]
+  // private fields
 }
 pub fn Scheduler::cancel(Self, UInt64) -> Unit
+pub fn Scheduler::has_pending(Self) -> Bool
 pub fn Scheduler::new(Budget, frame? : UInt64) -> Self
 pub fn Scheduler::next(Self) -> Chunk? raise Refused
 pub fn Scheduler::on_max_data(Self, UInt64) -> Unit

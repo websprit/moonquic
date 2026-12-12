@@ -977,6 +977,11 @@ pub(all) struct Out {
 }
 
 ///|
+fn Out::has_pending(self : Out) -> Bool {
+  self.pending > 0UL || (self.fin_queued && !self.fin_sent)
+}
+
+///|
 /// A scheduling decision: send `length` bytes of `stream` at `offset`, ending it when
 /// `fin`.
 #derive(Eq, Debug)
@@ -1003,6 +1008,9 @@ pub struct Scheduler {
   streams : Map[UInt64, Out]
   order : Array[UInt64]
   mut cursor : Int32
+  // Open streams can be idle for a long time between writes. Count each
+  // stream with data or a FIN once, even when it has no byte credit yet.
+  priv mut queued : Int32
   frame : UInt64
   /// The streams this end has ever opened. `streams` drops one when its last frame goes out,
   /// but the peer may still answer on a bidirectional stream, and §19.8 turns on whether this
@@ -1013,7 +1021,22 @@ pub struct Scheduler {
 ///|
 /// A scheduler over `budget`, with frames capped at `frame` bytes.
 pub fn Scheduler::new(budget : Budget, frame~ : UInt64 = frame) -> Scheduler {
-  { budget, streams: Map([]), order: [], cursor: 0, frame, opened: Set([]), }
+  {
+    budget,
+    streams: Map([]),
+    order: [],
+    cursor: 0,
+    queued: 0,
+    frame,
+    opened: Set([]),
+  }
+}
+
+///|
+/// Whether any stream still needs a STREAM frame, including a FIN without
+/// payload. A blocked stream remains pending until it gets credit or is reset.
+pub fn Scheduler::has_pending(self : Scheduler) -> Bool {
+  self.queued > 0
 }
 
 ///|
@@ -1045,8 +1068,10 @@ pub fn Scheduler::opened(self : Scheduler, id : UInt64) -> Bool {
 ///|
 /// Drop stream `id`: nothing more of it is scheduled.
 pub fn Scheduler::cancel(self : Scheduler, id : UInt64) -> Unit {
-  guard self.streams.contains(id) else { return }
-  self.streams.remove(id)
+  guard self.streams.get(id) is Some(out) else { return }
+  if out.has_pending() {
+    self.queued -= 1
+  }
   self.retire(id)
 }
 
@@ -1065,13 +1090,21 @@ fn Scheduler::retire(self : Scheduler, id : UInt64) -> Unit {
 
 ///|
 pub fn Scheduler::queue(self : Scheduler, id : UInt64, n : UInt64) -> Unit {
-  self.ensure(id).pending += n
+  let out = self.ensure(id)
+  if n > 0UL && !out.has_pending() {
+    self.queued += 1
+  }
+  out.pending += n
 }
 
 ///|
 /// Mark stream `id` finished: the FIN rides the frame that drains it, or goes alone.
 pub fn Scheduler::queue_fin(self : Scheduler, id : UInt64) -> Unit {
-  self.ensure(id).fin_queued = true
+  let out = self.ensure(id)
+  if !out.has_pending() {
+    self.queued += 1
+  }
+  out.fin_queued = true
 }
 
 ///|
@@ -1111,16 +1144,15 @@ fn Scheduler::ensure(self : Scheduler, id : UInt64) -> Out {
 /// Streams take turns: whichever sent last goes to the back, so one stream with a great
 /// deal queued cannot starve the rest.
 pub fn Scheduler::next(self : Scheduler) -> Chunk? raise Refused {
+  guard self.has_pending() else { return None }
   let n = self.order.length()
-  if n == 0 {
-    return None
-  }
   for k = 0; k < n; k = k + 1 {
     let at = (self.cursor + k) % n
     let id = self.order[at]
     guard self.streams.get(id) is Some(out) else {
       abort("moonquic: the scheduler's order and streams disagree")
     }
+    guard out.has_pending() else { continue }
     let window = self.budget.available(id)
     let take = min(min(out.pending, window), self.frame)
     if take > 0UL {
@@ -1129,6 +1161,9 @@ pub fn Scheduler::next(self : Scheduler) -> Chunk? raise Refused {
       let chunk = { stream: id, offset: out.offset, length: take, fin: last, }
       out.offset += take
       out.pending -= take
+      if out.pending == 0UL {
+        self.queued -= 1
+      }
       if last {
         out.fin_sent = true
       }
@@ -1139,6 +1174,7 @@ pub fn Scheduler::next(self : Scheduler) -> Chunk? raise Refused {
       return Some(chunk)
     }
     if out.pending == 0UL && out.fin_queued && !out.fin_sent {
+      self.queued -= 1
       out.fin_sent = true
       self.cursor = (at + 1) % n
       self.retire(id)

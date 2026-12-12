@@ -235,6 +235,7 @@ pub struct Session[A] {
   priv initial_out : Outbox
   priv handshake_out : Outbox
   priv mut app_crypto_at : UInt64
+  priv app_cipher : ((@crypto.Keys) -> @crypto.Suite?)?
   priv mut suite : @crypto.Suite
   priv mut app_rx_secret : Bytes
   priv mut app_tx_secret : Bytes
@@ -280,6 +281,7 @@ fn[A] Session::new(
   initial? : Bytes,
   tls? : @tls.Conn,
   pending? : Pending,
+  app_cipher? : (@crypto.Keys) -> @crypto.Suite?,
   version~ : UInt32 = @packet.version1,
   congestion~ : Congestion = NewReno,
 ) -> Session[A] {
@@ -346,6 +348,7 @@ fn[A] Session::new(
     initial_out: Outbox::new(),
     handshake_out: Outbox::new(),
     app_crypto_at: 0UL,
+    app_cipher,
     suite: @crypto.suite,
     app_rx_secret: b"",
     app_tx_secret: b"",
@@ -502,6 +505,7 @@ pub fn[A] Session::install_app_keys(
         suite=self.suite,
         version=self.constants,
       ),
+      app_cipher?=self.app_cipher,
     ),
   )
   self.app_rx_secret = client_secret
@@ -512,6 +516,7 @@ pub fn[A] Session::install_app_keys(
         suite=self.suite,
         version=self.constants,
       ),
+      app_cipher?=self.app_cipher,
     ),
   )
   self.app_tx_secret = server_secret

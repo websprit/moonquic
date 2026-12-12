@@ -469,6 +469,41 @@ fn next_send(sch : Scheduler) -> Chunk raise {
 }
 
 ///|
+test "scheduler tracks pending data independently of open streams and flow control" {
+  let sch = Scheduler::new(Budget::new(2UL, 16UL), frame=2UL)
+  sch.queue(0UL, 0UL)
+  assert_true(sch.opened(0UL))
+  assert_false(sch.has_pending())
+  sch.queue(0UL, 1UL)
+  sch.queue(0UL, 1UL)
+  sch.queue(4UL, 1UL)
+  assert_eq(next_send(sch).length, 2UL)
+  assert_eq(sch.next(), None)
+  assert_true(sch.has_pending())
+  // Stream zero drained without a FIN. Its FIN needs no byte credit.
+  sch.queue_fin(0UL)
+  sch.queue_fin(0UL)
+  let fin = next_send(sch)
+  assert_true(fin.fin && fin.length == 0UL && fin.offset == 2UL)
+  assert_true(sch.has_pending())
+  sch.on_max_data(3UL)
+  assert_eq(next_send(sch).stream, 4UL)
+  assert_false(sch.has_pending())
+  // A later write to a drained stream must wake the scheduler again.
+  sch.queue(4UL, 1UL)
+  sch.queue_fin(4UL)
+  sch.queue(8UL, 3UL)
+  sch.cancel(8UL)
+  sch.cancel(8UL)
+  assert_true(sch.has_pending())
+  sch.on_max_data(8UL)
+  let tail = next_send(sch)
+  assert_true(tail.fin && tail.length == 1UL && tail.offset == 1UL)
+  assert_false(sch.has_pending())
+  assert_eq(sch.next(), None)
+}
+
+///|
 test "scheduler: round-robins streams and caps each frame by the max frame size" {
   let sch = Scheduler::new(Budget::new(1000UL, 1000UL), frame=300UL)
   sch.queue(0UL, 500UL)

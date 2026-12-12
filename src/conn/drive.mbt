@@ -434,6 +434,9 @@ fn[A] Session::overhead(self : Session[A], level : Level) -> Int32 {
 /// Build a datagram for a connection with a TLS server: the handshake levels' ACKs and CRYPTO in
 /// one coalesced datagram, or a 1-RTT packet alone (RFC 9000 §12.2).
 fn[A] Session::assemble(self : Session[A], now : Int64) -> Unit raise {
+  if self.initial_gone && self.handshake_gone {
+    return self.next_app_packet(now)
+  }
   let limit = self.cfg.max_datagram.to_int()
   let planned : Array[(Level, Bytes, Int64)] = []
   let mut used = 0
@@ -522,10 +525,11 @@ fn roll(
   secret : Bytes,
   keys : @crypto.Keys,
   suite : @crypto.Suite,
+  app_cipher? : (@crypto.Keys) -> @crypto.Suite?,
   version~ : @crypto.Version = @crypto.version,
 ) -> (Bytes, @crypto.Keys) {
   let (next, rolled) = @crypto.next(secret[:], suite~, version~)
-  (next, prepare_app_keys({ ..rolled, hp: keys.hp, }))
+  (next, prepare_app_keys({ ..rolled, hp: keys.hp, }, app_cipher?))
 }
 
 ///|
@@ -546,6 +550,7 @@ fn[A] Session::open_app(
     self.app_rx_secret,
     keys,
     self.suite,
+    app_cipher?=self.app_cipher,
     version=self.constants,
   )
   let moved = recv_short(packet, n, next, largest~, path~)
@@ -554,6 +559,7 @@ fn[A] Session::open_app(
     self.app_tx_secret,
     tx,
     self.suite,
+    app_cipher?=self.app_cipher,
     version=self.constants,
   )
   self.app_rx = Some(next)

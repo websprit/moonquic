@@ -48,6 +48,7 @@ priv struct Part {
 /// What is still held for one stream, and where the next write starts.
 priv struct Held {
   parts : Array[Part]
+  mut unacked : UInt64
   mut end : UInt64
   mut finished : Bool
 }
@@ -207,7 +208,7 @@ pub fn Sender::queue_stream(self : Sender, id : UInt64, bytes : Bytes) -> Unit {
   let held = match self.held.get(id) {
     Some(h) => h
     None => {
-      let h : Held = { parts: [], end: 0UL, finished: false, }
+      let h : Held = { parts: [], unacked: 0UL, end: 0UL, finished: false, }
       self.held[id] = h
       h
     }
@@ -215,6 +216,7 @@ pub fn Sender::queue_stream(self : Sender, id : UInt64, bytes : Bytes) -> Unit {
   let size = bytes.length().to_uint64()
   held.parts.push({ offset: held.end, bytes, live: size, })
   held.end = held.end + size
+  held.unacked += size
   if self.uni_blocked(id) {
     self.pending_uni[id] = Write
   } else {
@@ -346,7 +348,7 @@ pub fn Sender::abandon(self : Sender, id : UInt64, code : UInt64) -> Unit {
 /// How many bytes written to stream `id` the peer has not acknowledged yet.
 pub fn Sender::buffered(self : Sender, id : UInt64) -> UInt64 {
   match self.held.get(id) {
-    Some(h) => h.parts.fold(init=0UL, (sum, p) => sum + p.live)
+    Some(h) => h.unacked
     None => 0UL
   }
 }
@@ -357,8 +359,11 @@ fn Sender::materialize(self : Sender, send : @stream.Chunk) -> @frame.Frame {
   let stop = send.offset + send.length
   if self.held.get(send.stream) is Some(held) {
     for part in held.parts {
+      if part.offset >= stop {
+        break
+      }
       let end = part.offset + part.bytes.length().to_uint64()
-      if end <= send.offset || part.offset >= stop {
+      if end <= send.offset {
         continue
       }
       let from = if send.offset > part.offset {
@@ -392,6 +397,16 @@ fn Sender::next_chunk(self : Sender) -> Reliable[@stream.Chunk]? raise {
 }
 
 ///|
+/// In-flight frames alone require no polling. Retransmissions and reliable
+/// control frames can remain queued after the last stream has retired.
+fn Sender::has_pending(self : Sender) -> Bool {
+  self.sched.has_pending() ||
+  !self.retransmit.is_empty() ||
+  !self.control.is_empty() ||
+  !self.datagrams.is_empty()
+}
+
+///|
 /// The next packet to send at `now`, or `None` when the congestion window is closed or nothing
 /// is queued (RFC 9002 §7). Control frames go first, then one retransmission or one fresh chunk;
 /// the packet is recorded in the recovery state and its contents remembered for retransmission.
@@ -403,6 +418,7 @@ pub fn Sender::poll_send(
   zero~ : Bool = false,
 ) -> (Int64, Array[@frame.Frame])? raise {
   let probing = self.probes > 0
+  guard probing || self.has_pending() else { return None }
   guard self.recovery.can_send(1L) || probing else { return None }
   // A probe exists to find out whether anything gets through, so it is not paced.
   guard probing || self.pacer.allow(now, self.max_datagram) else { return None }
@@ -522,6 +538,9 @@ fn Sender::settle(self : Sender, carried : Carried) -> Unit {
     guard self.held.get(chunk.stream) is Some(held) else { continue }
     let stop = chunk.offset + chunk.length
     for part in held.parts {
+      if part.offset >= stop {
+        break
+      }
       let end = part.offset + part.bytes.length().to_uint64()
       let from = if chunk.offset > part.offset {
         chunk.offset
@@ -530,7 +549,9 @@ fn Sender::settle(self : Sender, carried : Carried) -> Unit {
       }
       let to = if stop < end { stop } else { end }
       if to > from {
-        part.live = part.live - (to - from)
+        let acknowledged = to - from
+        part.live -= acknowledged
+        held.unacked -= acknowledged
       }
     }
     while held.parts.length() > 0 && held.parts[0].live == 0UL {
@@ -680,4 +701,15 @@ pub fn Sender::pacing_rate(self : Sender) -> Double {
 /// that got `None` from `poll_send` arms a timer on this and comes back.
 pub fn Sender::paced_at(self : Sender, now : Int64) -> Int64? {
   self.pacer.next_at(now, self.max_datagram)
+}
+
+///|
+/// A pacing deadline for a driver after `poll_send` returned `None`. An idle
+/// sender waits for new work, a full window for ACKs or loss recovery, and
+/// probes bypass pacing. `paced_at` remains the raw credit query.
+pub fn Sender::send_wakeup_at(self : Sender, now : Int64) -> Int64? {
+  guard self.probes == 0 && self.has_pending() && self.recovery.can_send(1L) else {
+    return None
+  }
+  self.paced_at(now)
 }

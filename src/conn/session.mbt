@@ -236,6 +236,9 @@ pub struct Session[A] {
   priv datagrams : Array[Bytes]
   priv initial_out : Outbox
   priv handshake_out : Outbox
+  priv crypto_rtt : @recovery.Rtt
+  /// Original server Initial PN, its duplicate's PN and send time.
+  priv mut initial_probe : (Int64, Int64, Int64)?
   priv mut app_crypto_at : UInt64
   priv app_cipher : ((@crypto.Keys) -> @crypto.Suite?)?
   priv mut suite : @crypto.Suite
@@ -350,6 +353,8 @@ fn[A] Session::new(
     datagrams: [],
     initial_out: Outbox::new(),
     handshake_out: Outbox::new(),
+    crypto_rtt: @recovery.Rtt::new(),
+    initial_probe: None,
     app_crypto_at: 0UL,
     app_cipher,
     suite: @crypto.suite,
@@ -791,7 +796,7 @@ fn[A : Eq] Session::on_datagram(
     let packet = view[0:size].to_owned()
     at = at + size
     match h.packet_type {
-      @packet.Kind::Initial => self.on_initial(packet, now)
+      @packet.Kind::Initial => self.on_initial(packet, now, from == self.peer)
       @packet.Kind::Handshake => self.on_handshake(packet, now)
       @packet.Kind::ZeroRtt => self.on_zero_rtt(packet, now)
       // A server sends no Retry to itself.
@@ -871,6 +876,7 @@ fn[A] Session::on_initial(
   self : Session[A],
   datagram : Bytes,
   now : Int64,
+  same_peer : Bool,
 ) -> Unit raise {
   guard !self.initial_gone else { return }
   let space = self.core.conn.space(Level::Initial)
@@ -898,6 +904,9 @@ fn[A] Session::on_initial(
     return self.close(protocol_violation, b"reserved bits set", now)
   }
   guard self.admit(Level::Initial, frames, now) else { return }
+  let followup = same_peer &&
+    self.tls is Some(_) &&
+    pn > space.largest_received()
   match self.pending {
     Some(_) => self.on_first_crypto(frames, pn, now)
     None =>
@@ -910,6 +919,9 @@ fn[A] Session::on_initial(
       }
   }
   self.on_frames(Level::Initial, frames, now)
+  if followup {
+    self.probe_client_hello(space, frames, now)
+  }
 }
 
 ///|
@@ -952,6 +964,9 @@ fn[A] Session::on_handshake(
       let _ = self.core.on_handshake_frames(frames, pn, self.hs_rx_secret)
     }
   }
+  // Finished can share a packet with the ACK of our Handshake flight.
+  // Retire its send timestamps only after applying that ACK.
+  defer (if self.handshake_gone { self.handshake_out.clear() })
   self.on_frames(Level::Handshake, frames, now)
 }
 
@@ -1076,7 +1091,7 @@ fn[A] Session::on_frames(
         self.core.conn.on_ack_received(level, largest.reinterpret_as_int64())
         match level {
           Application => self.sender.on_ack(frame, now)
-          _ => self.outbox(level).on_ack(frame)
+          _ => self.on_crypto_ack(level, frame, largest, now)
         }
       }
       // §4.1: a PATH_ACK settles numbers in the space of the path it names, and says nothing

@@ -382,10 +382,9 @@ pub fn Keys::nonce_at(self : Keys, path : UInt64, number : Int64) -> Bytes {
 /// checked against it without a key schedule.
 fn path_nonce(iv : BytesView, path : UInt64, number : Int64) -> Bytes {
   let n = iv.length()
-  let buf = Buffer()
   // The PPN is the path id in the four bytes just above the packet number, then the number in
   // the low eight. An IV longer than twelve bytes leaves the top ones alone.
-  for i = 0; i < n; i = i + 1 {
+  Bytes::makei(n, i => {
     let at = n - 1 - i
     let byte = if at >= 8 {
       if at < 12 {
@@ -396,9 +395,8 @@ fn path_nonce(iv : BytesView, path : UInt64, number : Int64) -> Bytes {
     } else {
       ((number >> (at * 8)) & 0xffL).to_int()
     }
-    buf.write_byte((iv[i].to_int() ^ byte).to_byte())
-  }
-  buf.to_bytes()
+    (iv[i].to_int() ^ byte).to_byte()
+  })
 }
 
 ///|
@@ -650,14 +648,18 @@ fn join_packet(
   size : Int32,
 ) -> Bytes {
   let at = header.length() - size
-  let buf = Buffer(capacity=header.length() + body.length())
-  buf.write_byte(first.to_byte())
-  buf.write_bytesview(header[1:at])
+  let out : FixedArray[Byte] = FixedArray::make(
+    header.length() + body.length(),
+    0,
+  )
+  out[0] = first.to_byte()
+  out.blit_from_bytesview(1, header[1:at])
   for i in 0..<size {
-    buf.write_byte((header[at + i].to_int() ^ mask[i + 1].to_int()).to_byte())
+    out[at + i] = (header[at + i].to_int() ^ mask[i + 1].to_int()).to_byte()
   }
-  buf.write_bytesview(body)
-  buf.to_bytes()
+  out.blit_from_bytesview(header.length(), body)
+  // Only this function owns the array. Publish it without copying again.
+  out.unsafe_reinterpret_as_bytes()
 }
 
 ///|

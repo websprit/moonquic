@@ -124,7 +124,8 @@ fn write_ack(
 ///|
 /// Encode a frame to its wire bytes.
 pub fn encode(f : Frame) -> Bytes {
-  let buf = Buffer()
+  // A STREAM prefix has one type byte and three varints at most.
+  let buf = Buffer(capacity=if f is Stream(..) { 25 } else { 0 })
   match f {
     Padding(n) =>
       for _i = 0; _i < n; _i = _i + 1 {
@@ -145,7 +146,8 @@ pub fn encode(f : Frame) -> Bytes {
       @quic.write(buf, id)
       @quic.write(buf, offset)
       @quic.write(buf, data.length().to_uint64())
-      buf.write_bytesview(data[:])
+      // Join once, without growing and then copying a payload-sized buffer.
+      return buf.to_bytes() + data
     }
     Datagram(data~) => {
       // Always the length-prefixed form (0x31), so the frame is self-delimiting and can
@@ -931,7 +933,8 @@ pub fn Seen::read(
     out.push((lo, hi))
     smallest = lo
   }
-  { runs: out.rev(), }
+  out.rev_in_place()
+  { runs: out, }
 }
 
 ///|
@@ -943,7 +946,12 @@ pub fn Frame::acked(self : Frame) -> Array[(UInt64, UInt64)] raise Refused {
     | AckEcn(largest~, first_range~, ranges~, ..)
     | PathAck(largest~, first_range~, ranges~, ..)
     | PathAckEcn(largest~, first_range~, ranges~, ..) =>
-      Seen::read(largest, first_range, ranges).ranges()
+      if ranges.is_empty() && first_range <= largest {
+        [(largest - first_range, largest)]
+      } else {
+        // A fresh decode already owns its runs.
+        Seen::read(largest, first_range, ranges).runs
+      }
     _ => []
   }
 }

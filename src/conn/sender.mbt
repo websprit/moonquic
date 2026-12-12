@@ -355,31 +355,40 @@ pub fn Sender::buffered(self : Sender, id : UInt64) -> UInt64 {
 
 ///|
 fn Sender::materialize(self : Sender, send : @stream.Chunk) -> @frame.Frame {
-  let out = Buffer(capacity=send.length.to_int())
-  let stop = send.offset + send.length
-  if self.held.get(send.stream) is Some(held) {
-    for part in held.parts {
-      if part.offset >= stop {
-        break
-      }
-      let end = part.offset + part.bytes.length().to_uint64()
-      if end <= send.offset {
-        continue
-      }
-      let from = if send.offset > part.offset {
-        (send.offset - part.offset).to_int()
-      } else {
-        0
-      }
-      let to = if stop < end {
-        (stop - part.offset).to_int()
-      } else {
-        part.bytes.length()
-      }
-      out.write_bytesview(part.bytes[from:to])
-    }
+  let data = self.chunk_bytes(send)
+  Stream(id=send.stream, offset=send.offset, fin=send.fin, data~)
+}
+
+///|
+fn Sender::chunk_bytes(self : Sender, send : @stream.Chunk) -> Bytes {
+  guard send.length > 0UL && self.held.get(send.stream) is Some(held) else {
+    return b""
   }
-  Stream(id=send.stream, offset=send.offset, fin=send.fin, data=out.to_bytes())
+  let stop = send.offset + send.length
+  let mut out : FixedArray[Byte] = []
+  let mut pos = 0
+  for part in held.parts {
+    if part.offset >= stop {
+      break
+    }
+    let end = part.offset + part.bytes.length().to_uint64()
+    if end <= send.offset {
+      continue
+    }
+    let from = (send.offset.max(part.offset) - part.offset).to_int()
+    let n = (stop.min(end) - part.offset).to_int() - from
+    if n == send.length.to_int() {
+      // A relayed MTU-sized write often matches one whole chunk.
+      return part.bytes[from:from + n].to_owned()
+    }
+    if pos == 0 {
+      out = FixedArray::make(send.length.to_int(), 0)
+    }
+    out.blit_from_bytes(pos, part.bytes, from, n)
+    pos += n
+  }
+  // The new array is local. No mutable alias survives this conversion.
+  out.unsafe_reinterpret_as_bytes()
 }
 
 ///|
@@ -577,29 +586,38 @@ pub fn Sender::on_ack(
       delay.reinterpret_as_int64() << self.ack_exponent
     _ => 0L
   }
-  let lost = self.recovery.on_ack(frame, now, ack_delay=delay)
   let acked = frame.acked()
-  // Frame::acked returns ascending ranges. Most packets in a busy
-  // flight are newer than the newest range of this ACK.
-  let largest = if acked.is_empty() { 0UL } else { acked[acked.length() - 1].1 }
-  let covers = fn(pn : Int64) -> Bool {
-    let number = pn.reinterpret_as_uint64()
-    number <= largest && acked.any(r => number >= r.0 && number <= r.1)
-  }
-  self.in_packet.retain((pn, carried) => {
-    if covers(pn) {
-      self.settle(carried)
-      false
-    } else {
-      true
+  // Sender assigns packet numbers in increasing order. Walk only the part
+  // of the flight this ACK can cover before recovery removes it. Validate
+  // all ranges first and never iterate over absent packet numbers.
+  let mut i = 0
+  for packet in self.recovery.flight.packets {
+    let pn = packet.pn.reinterpret_as_uint64()
+    while i < acked.length() && acked[i].1 < pn {
+      i += 1
     }
-  })
+    if i == acked.length() {
+      break
+    }
+    if acked[i].0 <= pn &&
+      self.in_packet.remove_and_get(packet.pn) is Some(carried) {
+      self.settle(carried)
+    }
+  }
+  let lost = self.recovery.on_ack(frame, now, ack_delay=delay)
   if !self.late.is_empty() {
     // Settle first. A single ACK can invalidate several receipts for
     // the same frames, including earlier entries in this array.
+    let largest = if acked.is_empty() {
+      0UL
+    } else {
+      acked[acked.length() - 1].1
+    }
     for receipt in self.late {
+      let n = receipt.pn.reinterpret_as_uint64()
       if now < receipt.expires &&
-        covers(receipt.pn) &&
+        n <= largest &&
+        acked.any(r => n >= r.0 && n <= r.1) &&
         receipt.carried.pending() {
         if self.congestion is Bbr {
           self.recovery.on_spurious_loss(receipt.pn, now)

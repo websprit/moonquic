@@ -259,6 +259,8 @@ pub impl Control for Bbr with fn on_congestion(self, at~, now~) {
 pub impl Control for Bbr with fn on_persistent(self) {
   self.window = self.minimum()
   self.btl_bw = 0.0
+  self.full_bw = 0.0
+  self.full_bw_count = 0
   self.mode = ProbeRtt
   self.probe_loss = false
   self.resumed = false
@@ -307,7 +309,10 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
     self.start_sampling(now)
   }
   let elapsed = now - self.sample_at
-  if elapsed >= self.min_rtt && elapsed > 0L {
+  // Persistent loss clears the bandwidth model. The four-packet probe
+  // (possibly followed by a long idle interval) cannot measure capacity.
+  let restarting = self.mode == ProbeRtt && self.btl_bw == 0.0
+  if !restarting && elapsed >= self.min_rtt && elapsed > 0L {
     let bytes = self.delivered - self.sample_delivered
     let rate = bytes.to_double() / elapsed.to_double()
     if rate > self.btl_bw {
@@ -315,8 +320,12 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
     }
     self.sample_delivered = self.delivered
     self.sample_at = now
-    // A small exchange that drained the flight cannot establish a plateau.
-    let sparse = self.in_flight == 0L && bytes < bbr_initial_window(self.policy)
+    // A small control exchange can overlap another one while subscribers
+    // join. Neither this nor a small, drained flight establishes capacity.
+    let sparse = (
+        self.in_flight == 0L && bytes < bbr_initial_window(self.policy)
+      ) ||
+      bytes + self.in_flight < self.policy.datagram
     if self.mode == Startup && !sparse {
       if self.btl_bw >= self.full_bw * 1.25 {
         self.full_bw = self.btl_bw
@@ -371,16 +380,34 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
       // the window small, which is the safe direction.
       if now - self.probe_rtt_at >= probe_rtt_period && self.probe_rtt_done {
         self.min_rtt_at = now
-        self.mode = ProbeBw
-        self.cycle = 2
-        self.cycle_at = now
+        if restarting {
+          self.mode = Startup
+          self.start_sampling(now)
+        } else {
+          self.mode = ProbeBw
+          self.cycle = 2
+          self.cycle_at = now
+        }
       }
   }
   let target = self.target()
   if self.mode == Startup {
     // Sparse control ACKs must not shrink the initial flight. A compressed
     // ACK train can grow the window by at most the bytes it delivered.
-    if target > self.window {
+    // A small setup exchange can leave the model below the initial
+    // window. Credit a busy first flight byte for byte until a window
+    // has been delivered. Losses and drained control ACKs earn nothing.
+    let initial = bbr_initial_window(self.policy)
+    if self.window < initial {
+      let grown = self.window + size
+      self.window = if grown < initial { grown } else { initial }
+    } else if self.btl_bw > 0.0 &&
+      self.min_rtt_at >= 0L &&
+      self.in_flight > 0L &&
+      self.in_flight + size >= self.policy.datagram &&
+      self.delivered < initial {
+      self.window += size
+    } else if target > self.window {
       let grown = self.window + size
       self.window = if target < grown { target } else { grown }
     }
@@ -415,8 +442,8 @@ pub impl Control for Bbr with fn on_rtt(self, sample~, now~) {
 
 ///|
 /// Pace at the bottleneck rate times the mode's gain. During startup allow
-/// at least the initial flight per minimum RTT, even if the first samples
-/// came from small control packets. Until a sample arrives State uses its
+/// the initial flight per minimum RTT as a floor before applying the
+/// startup gain, even for small control samples. Until a sample arrives State uses its
 /// window-based fallback (RFC 9002 §7.7).
 pub impl Control for Bbr with fn pacing_rate(self) {
   if self.btl_bw <= 0.0 {
@@ -426,7 +453,8 @@ pub impl Control for Bbr with fn pacing_rate(self) {
     if self.mode == Startup && self.min_rtt > 0L {
       let initial = bbr_initial_window(self.policy).to_double() /
         self.min_rtt.to_double()
-      Some(if rate > initial { rate } else { initial })
+      let floor = initial * startup_gain
+      Some(if rate > floor { rate } else { floor })
     } else {
       Some(rate)
     }

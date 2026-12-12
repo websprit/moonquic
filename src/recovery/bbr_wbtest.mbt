@@ -130,7 +130,9 @@ test "persistent congestion starts a full probe interval on an absolute clock" {
   cc.on_ack_at(1200L, now=at + 199_999L)
   assert_eq(cc.mode(), ProbeRtt)
   cc.on_ack_at(1200L, now=at + 200_000L)
-  assert_eq(cc.mode(), ProbeBw)
+  // A collapsed path has no bandwidth model to resume.
+  assert_eq(cc.mode(), Startup)
+  assert_eq(cc.bandwidth(), 0.0)
   assert_eq(cc.min_rtt(), 1500L)
 }
 

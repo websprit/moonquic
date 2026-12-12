@@ -353,7 +353,7 @@ pub fn Sender::buffered(self : Sender, id : UInt64) -> UInt64 {
 
 ///|
 fn Sender::materialize(self : Sender, send : @stream.Chunk) -> @frame.Frame {
-  let out = Buffer()
+  let out = Buffer(capacity=send.length.to_int())
   let stop = send.offset + send.length
   if self.held.get(send.stream) is Some(held) {
     for part in held.parts {
@@ -557,12 +557,6 @@ pub fn Sender::on_ack(
     _ => 0L
   }
   let lost = self.recovery.on_ack(frame, now, ack_delay=delay)
-  // Once all outstanding packets have left flight there is nothing to probe.
-  // New data must obey the normal pacing and congestion limits.
-  if self.probes > 0 && self.recovery.flight.packets.is_empty() {
-    self.probes = 0
-  }
-  self.pacer.set_rate(self.recovery.pacing_rate())
   let acked = frame.acked()
   let covers = fn(pn : Int64) -> Bool {
     let number = pn.reinterpret_as_uint64()
@@ -591,6 +585,21 @@ pub fn Sender::on_ack(
     }
     self.late.retain(r => now < r.expires && r.carried.pending())
   }
+  self.after_recovery(lost, now)
+}
+
+///|
+/// Both an ACK and the loss timer can empty the flight or change pacing.
+/// Keep receipts for reordering even if no further ACK triggered the loss.
+fn Sender::after_recovery(
+  self : Sender,
+  lost : Array[Int64],
+  now : Int64,
+) -> Unit {
+  if self.probes > 0 && self.recovery.flight.packets.is_empty() {
+    self.probes = 0
+  }
+  self.pacer.set_rate(self.recovery.pacing_rate())
   if !lost.is_empty() {
     // Two base PTOs, capped at two seconds even on a stalled path.
     let pto = self.recovery.pto()
@@ -610,16 +619,22 @@ pub fn Sender::on_ack(
 }
 
 ///|
-/// Handle the probe timeout firing at `now` (RFC 9002 §6.2.4). If the PTO deadline has passed with
+/// Run the loss timer before the probe timer at `now` (RFC 9002 §6.2).
+/// Time-threshold losses queue paced retransmissions and return false.
+/// If the PTO deadline has passed with
 /// packets still outstanding, re-queue the contents of the two oldest packets that still hold any
 /// as probes (§6.2.4 allows two, so one lost does not cost another timeout) — a later `poll_send`
 /// puts them back on the wire — and back off the timer for the next arming. A packet that went out
 /// again at an earlier timeout stays outstanding until an ACK settles it, which is why the oldest
-/// alone will not do. Unlike loss detection, this neither declares packets lost nor reduces the
+/// alone will not do. A PTO itself neither declares packets lost nor reduces the
 /// congestion window. Returns whether a probe was armed.
 pub fn Sender::on_pto_timeout(self : Sender, now : Int64) -> Bool {
   if !self.late.is_empty() {
     self.late.retain(receipt => now < receipt.expires)
+  }
+  if self.recovery.on_loss_timeout(now) is Some(lost) {
+    self.after_recovery(lost, now)
+    return false
   }
   guard self.recovery.pto_deadline() is Some(deadline) else { return false }
   guard now >= deadline else { return false }

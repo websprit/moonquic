@@ -192,6 +192,7 @@ pub fn State::can_send(Self, Int64) -> Bool
 pub fn State::in_flight(Self) -> Int64
 pub fn State::new(policy? : Policy, control? : &Control) -> Self
 pub fn State::on_ack(Self, @frame.Frame, Int64, ack_delay~ : Int64) -> Array[Int64] raise @frame.Refused
+pub fn State::on_loss_timeout(Self, Int64) -> Array[Int64]?
 pub fn State::on_new_path(Self) -> Unit
 pub fn State::on_pto(Self) -> Unit
 pub fn State::on_sent(Self, Int64, at~ : Int64, size~ : Int64) -> Unit

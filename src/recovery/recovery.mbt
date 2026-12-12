@@ -636,6 +636,26 @@ pub fn State::on_ack(
       }
     None => ()
   }
+  self.detect_loss(now, self.loss_delay(now))
+}
+
+///|
+/// Detect time-threshold loss between ACKs (RFC 9002 §6.1.2, §6.2).
+/// Only packets below the largest ACK are eligible. The flight preserves
+/// send order, so the common idle tick only checks the oldest packet.
+/// Returns the packets to retransmit, or None when no loss timer expired.
+/// A timeout here neither acknowledges bytes nor advances the PTO backoff.
+pub fn State::on_loss_timeout(self : State, now : Int64) -> Array[Int64]? {
+  guard self.rtt.sampled && !self.flight.packets.is_empty() else { return None }
+  let first = self.flight.packets[0]
+  guard first.pn < self.flight.largest_acked else { return None }
+  let delay = self.loss_delay(now)
+  guard now - first.at >= delay else { return None }
+  Some(self.detect_loss(now, delay))
+}
+
+///|
+fn State::detect_loss(self : State, now : Int64, delay : Int64) -> Array[Int64] {
   let lost = self.flight.lost(
     now,
     packets=if now < self.reorder_until {
@@ -643,26 +663,32 @@ pub fn State::on_ack(
     } else {
       self.policy.packets
     },
-    time=self.loss_delay(now),
+    time=delay,
   )
   if lost.length() > 0 {
     let mut earliest = lost[0].at
-    let mut latest = lost[0].at
+    // Only a consecutive run of losses proves there was no delivery
+    // between its endpoints. A gap may have been ACKed on a prior tick.
+    let mut start = earliest
+    let mut previous = lost[0].pn
+    let mut longest = 0L
     for p in lost {
       self.control.on_lost(p.size)
       if p.at < earliest {
         earliest = p.at
       }
-      if p.at > latest {
-        latest = p.at
+      if p.pn - previous > 1L {
+        start = p.at
       }
+      if p.at - start > longest {
+        longest = p.at - start
+      }
+      previous = p.pn
     }
     self.control.on_congestion(at=earliest, now~)
     // §7.6.2: nothing got through across a span longer than a congestion period, and
     // two lost packets are the least that can bound such a span.
-    if lost.length() >= 2 &&
-      latest - earliest >
-      self.rtt.pto(policy=self.policy) * self.policy.persistent {
+    if longest > self.rtt.pto(policy=self.policy) * self.policy.persistent {
       self.reorder_until = -1L
       self.control.on_persistent()
     }
@@ -728,7 +754,7 @@ pub fn State::pto_count(self : State) -> Int32 {
 /// backed off by `2^pto_count` (RFC 9002 §6.2.1). `None` when nothing is outstanding,
 /// which is the timer disarmed.
 pub fn State::pto_deadline(self : State) -> Int64? {
-  if self.flight.outstanding().length() == 0 {
+  if self.flight.packets.is_empty() {
     None
   } else {
     Some(self.last_sent + self.pto() * exp2(self.pto_count))

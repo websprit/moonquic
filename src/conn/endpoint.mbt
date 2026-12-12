@@ -19,6 +19,7 @@ pub struct Endpoint[A] {
   // Cache only ids. The public connection table owns the sessions.
   priv mut poll_ids : Array[Bytes]
   priv mut poll_next : Int32
+  priv mut pair_cid : Bytes?
   priv busy : Array[Session[A]]
   priv reset_key : Bytes
   /// The key a Retry's address validation token is tagged with, and how this endpoint names a
@@ -50,6 +51,7 @@ pub fn[A] Endpoint::new(
     stateless: [],
     poll_ids: [],
     poll_next: 0,
+    pair_cid: None,
     busy: [],
     reset_key: Bytes::make(32, 0),
     token_key: Bytes::make(16, 0),
@@ -95,6 +97,7 @@ pub fn[A] Endpoint::server(
     stateless: [],
     poll_ids: [],
     poll_next: 0,
+    pair_cid: None,
     busy: [],
     reset_key: rand(32),
     token_key: rand(16),
@@ -433,13 +436,27 @@ fn[A] Endpoint::lookup_short(
 ///|
 /// The next datagram to put on the wire and the peer to send it to, or `None` when no
 /// connection has one ready. Give each connection one turn per round,
-/// including packets sent on additional paths.
+/// including packets sent on additional paths. A batching driver may request
+/// up to two adjacent 1-RTT packets per turn for established streams. Check
+/// the congestion window and pacing on both, never wait for a second packet.
 pub fn[A] Endpoint::poll_out(
   self : Endpoint[A],
   now : Int64,
+  pair~ : Bool = false,
 ) -> (Bytes, A)? raise {
   if self.stateless.length() > 0 {
     return Some(self.stateless.remove(0))
+  }
+  if self.pair_cid is Some(cid) {
+    self.pair_cid = None
+    if pair &&
+      self.conns.get(cid) is Some(conn) &&
+      conn.confirmed &&
+      conn.phase == Active &&
+      conn.probes.is_empty() &&
+      conn.next_datagram(now) is Some(datagram) {
+      return Some((datagram, conn.peer))
+    }
   }
   let mut remaining = self.conns.length()
   if self.poll_ids.length() != remaining {
@@ -469,7 +486,15 @@ pub fn[A] Endpoint::poll_out(
       None => ()
     }
     match conn.next_datagram(now) {
-      Some(datagram) => return Some((datagram, conn.peer))
+      Some(datagram) => {
+        if pair &&
+          conn.confirmed &&
+          conn.phase == Active &&
+          conn.sender.sched.has_pending() {
+          self.pair_cid = Some(cid)
+        }
+        return Some((datagram, conn.peer))
+      }
       None => ()
     }
   }

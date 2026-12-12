@@ -57,3 +57,44 @@ test "stateless packets keep priority and blocked peers do not stop a round" {
   assert_eq(endpoint.poll_out(3L).unwrap().1, "blocked")
   assert_eq(endpoint.poll_out(3L), None)
 }
+
+///|
+test "batch polling pairs established streams without bypassing pacing or other peers" {
+  let endpoint : Endpoint[Bytes] = Endpoint::new(
+    Config::default(),
+    congestion=Bbr,
+  )
+  let peers = [b"client-a", b"client-b", b"client-c"]
+  for cid in peers {
+    let s = Session::new(
+      cid,
+      cid,
+      b"receiver",
+      endpoint.cfg,
+      0L,
+      congestion=Bbr,
+    )
+    s.install_app_keys(Bytes::make(32, 1), Bytes::make(32, 2))
+    s.confirmed = true
+    s.validated = true
+    s.queue_stream(0UL, Bytes::make(6000, 1))
+    endpoint.conns[cid] = s
+  }
+  for cid in peers {
+    for _ in 0..<2 {
+      assert_eq(endpoint.poll_out(1L, pair=true).unwrap().1, cid)
+    }
+  }
+  assert_eq(endpoint.poll_out(2L, pair=true).unwrap().1, peers[0])
+  let blocked = endpoint.conns.get(peers[0]).unwrap()
+  blocked.sender.recovery.control.on_sent(1000000L)
+  assert_eq(endpoint.poll_out(2L, pair=true).unwrap().1, peers[1])
+  endpoint.conns.remove(peers[1])
+  assert_eq(endpoint.poll_out(3L, pair=true).unwrap().1, peers[2])
+  let paced = endpoint.conns.get(peers[2]).unwrap()
+  paced.sender.pacer.set_rate(1.0)
+  paced.sender.pacer.spend(3L, 1000000L)
+  assert_true(paced.sender.paced_at(3L) is Some(_))
+  assert_eq(endpoint.poll_out(3L, pair=true), None)
+  assert_eq(endpoint.poll_out(2000000L, pair=true).unwrap().1, peers[2])
+}

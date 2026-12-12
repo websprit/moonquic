@@ -218,6 +218,8 @@ pub struct Session[A] {
   mut packets : Int32
   mut validated : Bool
   mut last_rx : Int64
+  /// Arrival of a new largest ACK-only packet, eligible for one data piggyback.
+  priv mut ack_only_at : Int64
   mut idle_timeout : Int64
   mut phase : Phase
   mut close_at : Int64
@@ -325,6 +327,7 @@ fn[A] Session::new(
     packets: 0,
     validated: false,
     last_rx: now,
+    ack_only_at: -1L,
     idle_timeout: cfg.idle_timeout,
     phase: Active,
     close_at: 0L,
@@ -1026,7 +1029,16 @@ fn[A : Eq] Session::on_app(
   }
   guard self.admit(Level::Application, frames, now, path~) else { return }
   self.last_rx = now
-  space.on_packet_received(pn, @packet.payload_elicits_ack(frames))
+  let eliciting = @packet.payload_elicits_ack(frames)
+  space.on_packet_received(pn, eliciting)
+  if path == 0UL && pn > largest {
+    self.ack_only_at = if !eliciting &&
+      frames.any(f => f is (Ack(..) | AckEcn(..))) {
+      now
+    } else {
+      -1L
+    }
+  }
   let frames = if from == self.peer {
     frames
   } else {

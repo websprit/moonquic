@@ -496,14 +496,68 @@ fn[A] Session::assemble(self : Session[A], now : Int64) -> Unit raise {
 }
 
 ///|
+/// After a gap in the peer's packet numbers, even a subsequent ACK-only
+/// packet can expose a lost STREAM to its sender (RFC 9000 §13.2.1).
+/// Report a new high only alongside existing data, never as a packet of
+/// its own. Leave control packets and the sender's recovery state alone.
+fn[A] Session::feedback_ack(
+  self : Session[A],
+  space : @packet.Space,
+  frames : Array[@frame.Frame],
+  now : Int64,
+) -> @frame.Frame? {
+  let at = self.ack_only_at
+  guard at >= 0L && now >= at && now - at <= self.cfg.max_ack_delay else {
+    self.ack_only_at = -1L
+    return None
+  }
+  let runs = space.received.runs
+  guard runs.length() > 1 else { return None }
+  // A clean path needs no extra feedback. Stop after 32 contiguous
+  // packets, even when an old gap persists in the duplicate history.
+  let (start, largest) = runs[runs.length() - 1]
+  guard largest - start < 32UL else { return None }
+  let body = match frames {
+    [Stream(id~, offset~, data~, ..)] => {
+      let n = data.length()
+      1 + @quic.size(id) + @quic.size(offset) + @quic.size(n.to_uint64()) + n
+    }
+    [Datagram(data~)] => {
+      let n = data.length()
+      1 + @quic.size(n.to_uint64()) + n
+    }
+    _ => return None
+  }
+  let room = self.cfg.max_datagram.to_int() - self.overhead(Application) - body
+  self.ack_only_at = -1L
+  // We advertise the default ACK delay exponent (3). Keep the same
+  // range budget as an ordinary ACK and respect the packet's true size.
+  guard room > 0 else { return None }
+  space.received.ack(
+    ((now - at) >> 3).reinterpret_as_uint64(),
+    max_bytes=room.min(48),
+  )
+}
+
+///|
 /// A 1-RTT packet: whatever the send loop has ready, with the ACK owed.
 fn[A] Session::next_app_packet(self : Session[A], now : Int64) -> Unit raise {
   guard self.app_tx is Some(_) else { return }
   let space = self.core.conn.space(Level::Application)
-  let ack = if space.ack_pending() { space.build_ack(0UL) } else { None }
+  let ack = if space.ack_pending() {
+    self.ack_only_at = -1L
+    space.build_ack(0UL)
+  } else {
+    None
+  }
   match self.sender.poll_send(now) {
     Some((pn, frames)) => {
       space.advance_past(pn)
+      let ack = if ack is None && self.ack_only_at >= 0L {
+        self.feedback_ack(space, frames, now)
+      } else {
+        ack
+      }
       match ack {
         Some(a) if @frame.encode(a).length() <= control_room =>
           self.emit(Level::Application, [a, ..frames], pn)

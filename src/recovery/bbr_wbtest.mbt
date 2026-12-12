@@ -49,6 +49,34 @@ test "a rising delivery rate grows the window above its start" {
 }
 
 ///|
+test "loss before the first delivery sample keeps the initial window across ACKs" {
+  let cc = Bbr::new()
+  let state = State::new(control=cc)
+  for pn in 0..<10 {
+    state.on_sent(pn.to_int64(), at=0L, size=1200L)
+  }
+  // Packets 1 through 3 arrived. The packet threshold declares only packet 0 lost.
+  let lost = state.on_ack(
+    Ack(largest=3UL, delay=0UL, first_range=2UL, ranges=[]),
+    60_000L,
+    ack_delay=0L,
+  )
+  assert_eq(lost, [0L])
+  // Only a millisecond has passed since the first ACK on a 60 ms path.
+  let more = state.on_ack(
+    Ack(largest=4UL, delay=0UL, first_range=0UL, ranges=[]),
+    61_000L,
+    ack_delay=0L,
+  )
+  assert_eq(more, [])
+  assert_eq(cc.bandwidth(), 0.0)
+  assert_eq(state.in_flight(), 6000L)
+  assert_eq(state.window(), 12_000L)
+  assert_eq(cc.mode(), Startup)
+  assert_true(state.can_send(1200L))
+}
+
+///|
 test "a loss does not halve a bbr window" {
   let cc = Bbr::new()
   cc.on_rtt(sample=1000L, now=0L)
@@ -58,6 +86,7 @@ test "a loss does not halve a bbr window" {
   let before = cc.window()
   cc.on_congestion(at=3000L, now=3000L)
   assert_eq(cc.window(), before)
+  assert_eq(cc.mode(), Drain)
 }
 
 ///|

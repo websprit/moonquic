@@ -225,12 +225,12 @@ pub impl Control for Bbr with fn on_lost(self, size) {
 }
 
 ///|
-/// A congestion signal. BBR does not treat loss as its signal: it leaves the window the
-/// model computes alone, and a loss in startup only ends startup early.
+/// Loss can end startup once the first delivery sample gives drain a target.
+/// Until then a zero bandwidth estimate would cut the window to three datagrams.
 pub impl Control for Bbr with fn on_congestion(self, at~, now~) {
   ignore(at)
   ignore(now)
-  if self.mode == Startup {
+  if self.mode == Startup && self.btl_bw > 0.0 {
     self.mode = Drain
   }
 }

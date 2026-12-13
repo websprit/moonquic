@@ -74,6 +74,19 @@ pub fn[A] Session::write(
 }
 
 ///|
+/// Report STREAM frame metadata as the sender builds each packet. The
+/// arguments are stream ID, byte offset, payload length, FIN, and whether
+/// this is a repeated transmission (including probes). The callback is
+/// synchronous and must not re-enter the connection. This observes packet
+/// construction only. Pass `None` to stop observing.
+pub fn[A] Session::set_stream_observer(
+  self : Session[A],
+  observer : ((UInt64, UInt64, Int32, Bool, Bool) -> Unit)?,
+) -> Unit {
+  self.sender.stream_observer = observer
+}
+
+///|
 /// How many bytes written to stream `id` the peer has not acknowledged, which is what an
 /// application paces itself by.
 pub fn[A] Session::buffered(self : Session[A], id : UInt64) -> UInt64 {

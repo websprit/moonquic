@@ -69,7 +69,7 @@ let probe_rtt_datagrams : Int64 = 4L
 pub struct Bbr {
   mut window : Int64
   mut in_flight : Int64
-  /// The maximum delivery rate seen, in bytes per microsecond.
+  /// The estimated peak delivery rate, in bytes per microsecond.
   mut btl_bw : Double
   /// The smallest round trip seen, in microseconds; the initial RTT until one arrives.
   mut min_rtt : Int64
@@ -94,6 +94,8 @@ pub struct Bbr {
   priv mut probe_loss : Bool
   priv mut lost_bytes : Int64
   priv mut recovery_rate : Double
+  priv mut recovery_samples : Int32
+  priv mut recovery_peak : Double
   priv mut resumed : Bool
   priv mut resume_startup : Bool
   priv mut probe_rtt_window : Int64
@@ -138,6 +140,8 @@ pub fn Bbr::new(policy~ : Policy = policy) -> Bbr {
     probe_loss: false,
     lost_bytes: 0L,
     recovery_rate: 0.0,
+    recovery_samples: 0,
+    recovery_peak: 0.0,
     resumed: false,
     resume_startup: false,
     probe_rtt_window: 0,
@@ -160,7 +164,7 @@ pub fn Bbr::mode(self : Bbr) -> Mode {
 }
 
 ///|
-/// The maximum delivery rate seen, in bytes per microsecond.
+/// The estimated peak delivery rate, in bytes per microsecond.
 pub fn Bbr::bandwidth(self : Bbr) -> Double {
   self.btl_bw
 }
@@ -233,6 +237,7 @@ pub impl Control for Bbr with fn in_flight(self) {
 pub impl Control for Bbr with fn on_sent(self, size) {
   if self.in_flight == 0L && size > 0L {
     self.resumed = true
+    self.recovery_samples = 0
   }
   self.in_flight = self.in_flight + size
 }
@@ -287,6 +292,7 @@ pub impl Control for Bbr with fn on_persistent(self) {
   self.probe_loss = false
   self.lost_bytes = 0L
   self.recovery_rate = 0.0
+  self.recovery_samples = 0
   self.resumed = false
   self.resume_startup = true
   self.probe_rtt_window = 0L
@@ -313,6 +319,36 @@ fn Bbr::start_sampling(self : Bbr, now : Int64) -> Unit {
 fn Bbr::begin_startup_round(self : Bbr, now : Int64) -> Unit {
   self.startup_round_at = now
   self.startup_round_end = self.delivered + self.in_flight
+}
+
+///|
+/// A compressed ACK train can leave a peak too high for steady delivery
+/// to qualify for any recovery allowance. Borrow MsQuic's ten-round
+/// horizon, but require consecutive loaded intervals: this sender has no
+/// per-packet app-limited marker. Only the maximum and count are needed.
+fn Bbr::observe_recovery_peak(
+  self : Bbr,
+  rate : Double,
+  bytes : Int64,
+  recovering : Bool,
+) -> Unit {
+  guard recovering &&
+    rate < 0.75 * self.btl_bw &&
+    bytes >= 4L * self.policy.datagram &&
+    self.in_flight >= self.minimum().max(self.bdp() / 2L) else {
+    self.recovery_samples = 0
+    return
+  }
+  if self.recovery_samples == 0 || rate > self.recovery_peak {
+    self.recovery_peak = rate
+  }
+  self.recovery_samples += 1
+  if self.recovery_samples == 10 {
+    // Keep one high-gain probe of headroom above the best delivery and
+    // never take more than one eighth off the model in a single step.
+    self.btl_bw = (self.btl_bw * 0.875).max(self.recovery_peak * probe_gain(0))
+    self.recovery_samples = 0
+  }
 }
 
 ///|
@@ -368,11 +404,12 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
     // for a larger allowance. Never add it to the bandwidth model.
     let continuing = self.recovery_rate > 0.0
     self.recovery_rate = 0.0
-    if self.mode == ProbeBw &&
+    let recovering = self.mode == ProbeBw &&
       elapsed <= 2L * self.min_rtt &&
       self.lost_bytes > 0L &&
-      self.lost_bytes <= bytes / 2L &&
-      rate >= 0.75 * self.btl_bw {
+      self.lost_bytes <= bytes / 2L
+    self.observe_recovery_peak(rate, bytes, recovering)
+    if recovering && rate >= 0.75 * self.btl_bw {
       let lost_rate = self.lost_bytes.to_double() / elapsed.to_double()
       let limit = if continuing { rate / 5.0 } else { rate / 8.0 }
       self.recovery_rate = if lost_rate < limit { lost_rate } else { limit }
@@ -426,6 +463,7 @@ pub impl Control for Bbr with fn on_ack_at(self, size, now~) {
     self.resume_startup = self.mode == Startup
     self.mode = ProbeRtt
     self.probe_loss = false
+    self.recovery_samples = 0
     self.probe_rtt_at = now
     self.probe_rtt_done = false
   }
@@ -515,6 +553,7 @@ pub impl Control for Bbr with fn on_rtt(self, sample~, now~) {
   }
   if sample > self.min_rtt + self.min_rtt / 2L {
     self.recovery_rate = 0.0
+    self.recovery_samples = 0
   }
   if self.sample_at < 0L {
     self.start_sampling(now)
@@ -601,6 +640,7 @@ pub impl Control for Bbr with fn on_new_path(self) {
   self.cycle_at = fresh.cycle_at
   self.lost_bytes = 0L
   self.recovery_rate = 0.0
+  self.recovery_samples = 0
   self.probe_loss = false
   self.resumed = false
   self.resume_startup = false

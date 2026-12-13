@@ -51,3 +51,51 @@ test "an ACK between two isolated losses breaks the persistent congestion interv
   assert_eq(cc.mode(), Startup)
   assert_eq(cc.in_flight(), 0L)
 }
+
+///|
+test "a newer retry can expire before an older reordered first transmission" {
+  let s = State::new()
+  s.on_sent(1L, at=0L, size=100L)
+  s.on_ack(
+    Ack(largest=1UL, delay=0UL, first_range=0UL, ranges=[]),
+    60000L,
+    ack_delay=0L,
+  )
+  |> ignore
+  s.reorder_until = 500000L
+  s.reorder_packets = 12L
+  s.on_sent(2L, at=61000L, size=100L)
+  s.on_stream_retry(3L, at=62000L, size=100L)
+  s.on_sent(4L, at=62000L, size=100L)
+  let ack : @frame.Frame = Ack(largest=4UL, delay=0UL, first_range=0UL, ranges=[])
+  assert_eq(s.on_ack(ack, 122000L, ack_delay=0L), [])
+  assert_eq(s.on_loss_timeout(129499L), None)
+  assert_eq(s.on_loss_timeout(129500L), Some([3L]))
+  assert_true(s.flight.retry.is_empty())
+  assert_eq(s.on_loss_timeout(135999L), None)
+  assert_eq(s.on_loss_timeout(136000L), Some([2L]))
+  assert_eq(s.in_flight(), 0L)
+}
+
+///|
+test "retry marking requires a later ACK and clears on ACK and path change" {
+  let s = State::new()
+  s.reorder_until = 1000000L
+  s.on_stream_retry(1L, at=0L, size=50L)
+  assert_eq(s.on_loss_timeout(999999L), None)
+  assert_true(s.flight.retry.contains(1L))
+  s.on_ack(
+    Ack(largest=1UL, delay=0UL, first_range=0UL, ranges=[]),
+    60000L,
+    ack_delay=0L,
+  )
+  |> ignore
+  assert_true(s.flight.retry.is_empty())
+  for i in 2..<140 {
+    s.on_stream_retry(i.to_int64(), at=62000L, size=50L)
+  }
+  assert_eq(s.flight.retry.length(), 128)
+  s.on_new_path()
+  assert_true(s.flight.retry.is_empty())
+  assert_eq(s.in_flight(), 6900L)
+}

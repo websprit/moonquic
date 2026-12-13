@@ -70,6 +70,7 @@ priv enum PendingUni {
 priv struct Reliable[T] {
   value : T
   mut state : Delivery
+  mut retransmission : Bool
 }
 
 ///|
@@ -340,7 +341,7 @@ pub fn Sender::queue_fin(self : Sender, id : UInt64) -> Unit {
 ///|
 /// Queue a control frame to go out reliably: it is sent again if the packet carrying it is lost.
 pub fn Sender::queue_control(self : Sender, frame : @frame.Frame) -> Unit {
-  self.control.push({ value: frame, state: Queued, })
+  self.control.push({ value: frame, state: Queued, retransmission: false, })
 }
 
 ///|
@@ -461,7 +462,7 @@ fn Sender::fresh_chunk(
   chunk : @stream.Chunk,
 ) -> Reliable[@stream.Chunk] {
   self.observe_stream(chunk, false)
-  { value: chunk, state: Queued, }
+  { value: chunk, state: Queued, retransmission: false, }
 }
 
 ///|
@@ -492,6 +493,31 @@ fn Sender::has_pending(self : Sender) -> Bool {
 }
 
 ///|
+/// A short STREAM retry need not wait for a full MTU of pacing credit.
+/// Only quote a smaller cost if the next selection is known without
+/// consuming any queue or rotating the priority scheduler. Retain the
+/// normal datagram reservation for probes, controls and uncertain ties.
+fn Sender::pacing_cost(self : Sender) -> Int64 {
+  guard self.congestion is Bbr &&
+    self.probes == 0 &&
+    self.control.is_empty() &&
+    self.datagrams.is_empty() &&
+    !self.retransmit.is_empty() &&
+    (
+      self.priorities is None ||
+      self.priority_turn == 7 ||
+      (self.retransmit.length() == 1 && !self.sched.has_pending())
+    ) else {
+    return self.max_datagram
+  }
+  let first = self.retransmit[0]
+  guard first.retransmission && self.can_repeat(first) else {
+    return self.max_datagram
+  }
+  first.value.length.reinterpret_as_int64().max(64L).min(self.max_datagram)
+}
+
+///|
 /// The next packet to send at `now`, or `None` when the congestion window is closed or nothing
 /// is queued (RFC 9002 §7). Control frames go first, then one retransmission or one fresh chunk;
 /// the packet is recorded in the recovery state and its contents remembered for retransmission.
@@ -506,7 +532,9 @@ pub fn Sender::poll_send(
   guard probing || self.has_pending() else { return None }
   guard self.recovery.can_send(1L) || probing else { return None }
   // A probe exists to find out whether anything gets through, so it is not paced.
-  guard probing || self.pacer.allow(now, self.max_datagram) else { return None }
+  guard probing || self.pacer.allow(now, self.pacing_cost()) else {
+    return None
+  }
   let frames : Array[@frame.Frame] = []
   let carried : Carried = { chunks: [], control: [], }
   let mut size = 0
@@ -553,13 +581,31 @@ pub fn Sender::poll_send(
   if probing {
     self.probes = self.probes - 1
   }
-  self.pacer.spend(now, size.to_int64())
   let pn = self.next_pn
   self.next_pn = self.next_pn + 1L
   if zero {
     self.late_from = self.next_pn
   }
-  self.recovery.on_sent(pn, at=now, size=size.to_int64())
+  let retry = self.congestion is Bbr &&
+    !probing &&
+    !zero &&
+    !carried.chunks.is_empty() &&
+    carried.chunks[0].retransmission
+  // A FIN-only retry still consumes a packet. Match the reservation floor
+  // without counting padding as STREAM bytes in loss recovery.
+  self.pacer.spend(
+    now,
+    if retry {
+      size.to_int64().max(64L)
+    } else {
+      size.to_int64()
+    },
+  )
+  if retry {
+    self.recovery.on_stream_retry(pn, at=now, size=size.to_int64())
+  } else {
+    self.recovery.on_sent(pn, at=now, size=size.to_int64())
+  }
   self.in_packet[pn] = carried
   Some((pn, frames))
 }
@@ -573,7 +619,7 @@ pub fn Sender::requeue_all(self : Sender) -> Unit {
   self.late.clear()
   self.late_from = self.next_pn
   for pn in self.in_packet.keys().collect() {
-    self.requeue(pn)
+    self.requeue(pn, replay=true)
   }
   self.probes = 0
 }
@@ -589,13 +635,21 @@ fn Sender::on_new_path(self : Sender) -> Unit {
 
 ///|
 /// Put what packet `pn` carried back in line.
-fn Sender::requeue(self : Sender, pn : Int64, probe~ : Bool = false) -> Unit {
+fn Sender::requeue(
+  self : Sender,
+  pn : Int64,
+  probe~ : Bool = false,
+  replay~ : Bool = false,
+) -> Unit {
   guard self.in_packet.get(pn) is Some(carried) else { return }
   if !probe {
     self.in_packet.remove(pn)
   }
   for chunk in carried.chunks {
     if chunk.carried_by(pn) {
+      if !probe {
+        chunk.retransmission = !replay
+      }
       chunk.state = Queued
       self.retransmit.push(chunk)
     }
@@ -721,6 +775,11 @@ fn Sender::after_recovery(
   if self.probes > 0 && self.recovery.flight.packets.is_empty() {
     self.probes = 0
   }
+  // Accrue elapsed credit at the old rate. Applying a new ProbeBW gain
+  // retroactively creates a burst or needlessly defers a ready retry.
+  if self.congestion is Bbr {
+    self.pacer.spend(now, 0L)
+  }
   self.pacer.set_rate(self.recovery.pacing_rate())
   if !lost.is_empty() {
     // Two base PTOs, capped at two seconds even on a stalled path.
@@ -809,5 +868,5 @@ pub fn Sender::send_wakeup_at(self : Sender, now : Int64) -> Int64? {
   guard self.probes == 0 && self.has_pending() && self.recovery.can_send(1L) else {
     return None
   }
-  self.paced_at(now)
+  self.pacer.next_at(now, self.pacing_cost())
 }

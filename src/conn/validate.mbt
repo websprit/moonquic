@@ -230,9 +230,17 @@ fn frame_fault(
       // §19.8: a peer's STREAM on a stream this end opened is only allowed on a bidirectional
       // one this end has already created — a unidirectional one it never writes on, and a
       // bidirectional one does not exist for the peer until this end opens it.
-      if @stream.is_local(id, server=standing.server) &&
-        (!@stream.is_bidi(id) || !standing.sched.opened(id)) {
-        Some({ code: stream_state_error, reason: b"STREAM on a local stream", })
+      if @stream.is_local(id, server=standing.server) {
+        if @stream.is_bidi(id) && standing.sched.opened(id) {
+          // A reply uses an existing local stream. Our advertised
+          // MAX_STREAMS only limits streams initiated by the peer.
+          None
+        } else {
+          Some({
+            code: stream_state_error,
+            reason: b"STREAM on a local stream",
+          })
+        }
       } else {
         stream_limit(id, standing)
       }

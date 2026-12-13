@@ -27,3 +27,21 @@ test "server reads the initial bidi count and monotonic MAX_STREAMS_BIDI over QU
   conn.apply_peer_params(Limits::new(streams_bidi=100UL).params())
   assert_eq(conn.max_server_bidi(), 150UL)
 }
+
+///|
+test "replies on local bidi streams do not use the peer-initiated stream limit" {
+  let server = new_server(cfg={ ..Config::default(), streams_bidi: 1UL, })
+  let client = make_client()
+  exchange(client, server, WALL, 1000L)
+  let conn = only_conn(server)
+  for i, id in [1UL, 5UL] {
+    let now = 2000L + i.to_int64() * 2000L
+    conn.write(id, b"question", fin=true)
+    exchange(client, server, WALL, now)
+    assert_eq(client.read(id), b"question")
+    client.write(id, b"reply", fin=true)
+    exchange(client, server, WALL, now + 1000L)
+    assert_eq(conn.read(id), b"reply")
+    assert_true(conn.finished(id))
+  }
+}

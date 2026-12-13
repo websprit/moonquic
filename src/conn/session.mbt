@@ -1142,7 +1142,10 @@ fn[A] Session::on_frames(
         return
       }
       MaxData(v) => self.sender.on_max_data(v)
-      MaxStreamData(id~, max~) => self.sender.on_max_stream_data(id, max)
+      MaxStreamData(id~, max~) =>
+        if accept_bidi_control(self.streams, id) {
+          self.sender.on_max_stream_data(id, max)
+        }
       MaxStreams(bidi=false, max~) => self.sender.on_max_server_uni(max)
       MaxStreams(bidi=true, max~) =>
         if max > self.peer_max_bidi {
@@ -1157,7 +1160,7 @@ fn[A] Session::on_frames(
         self.events.push(Reset(id, error_code))
       }
       StopSending(id~, error_code~) if live =>
-        self.events.push(Stopped(id, error_code))
+        self.sender.on_stop_sending(self.streams, self.events, id, error_code)
       @frame.Datagram(data~) =>
         // RFC 9221 §5: a DATAGRAM frame outside 0-RTT/1-RTT, or one we never said we
         // would receive, is a connection error.

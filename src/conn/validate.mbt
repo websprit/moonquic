@@ -255,10 +255,15 @@ fn frame_fault(
       } else {
         None
       }
+    StopSending(id~, ..) | MaxStreamData(id~, ..) if @stream.is_bidi(id) &&
+      !@stream.is_local(id, server=standing.server) =>
+      // §3.2: either frame can be the first mention of a peer bidi.
+      // Check the same stream count as STREAM, even in the same packet.
+      stream_limit(id, standing)
     StopSending(id~, ..)
     | MaxStreamData(id~, ..)
     | StreamDataBlocked(id~, ..) =>
-      // §19.5, §19.10, §19.13: these name a stream this end sends on, and one that exists.
+      // §19.5 and §19.10 forbid an unopened local or receive-only stream.
       if !@stream.is_writable(id, server=standing.server) {
         Some({
           code: stream_state_error,

@@ -233,9 +233,16 @@ fn Sender::hold(self : Sender, id : UInt64) -> Held {
 }
 
 ///|
+/// A bidi send half that was opened and is no longer held has already
+/// been acknowledged or reset. This includes a STOP before the first write.
+fn Sender::bidi_retired(self : Sender, id : UInt64) -> Bool {
+  @stream.is_bidi(id) && self.sched.opened(id) && !self.held.contains(id)
+}
+
+///|
 /// Queue `bytes` of application data to send on stream `id`, after anything queued before.
 pub fn Sender::queue_stream(self : Sender, id : UInt64, bytes : Bytes) -> Unit {
-  guard bytes.length() > 0 else { return }
+  guard bytes.length() > 0 && !self.bidi_retired(id) else { return }
   let held = self.hold(id)
   let size = bytes.length().to_uint64()
   held.parts.push({ offset: held.end, bytes, live: size, })
@@ -318,6 +325,7 @@ pub fn Sender::pending_datagrams(self : Sender) -> Int32 {
 ///|
 /// Mark stream `id` finished.
 pub fn Sender::queue_fin(self : Sender, id : UInt64) -> Unit {
+  guard !self.bidi_retired(id) else { return }
   self.hold(id).finished = true
   if self.uni_blocked(id) {
     self.pending_uni[id] = Write

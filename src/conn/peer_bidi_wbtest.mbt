@@ -124,3 +124,23 @@ test "MAX_STREAM_DATA opens the peer bidi receive half without charging bytes or
   assert_eq(conn.read(0UL), b"a")
   assert_eq(client.read(1UL), b"b")
 }
+
+///|
+test "reserving a bidi with open_stream still allows initial data and a standalone FIN" {
+  let server = new_server()
+  let client = make_client()
+  exchange(client, server, WALL, 1000L)
+  let conn = only_conn(server)
+  ignore(conn.take_events())
+  ignore(client.take_events())
+  assert_true(client.open_stream(0UL))
+  assert_true(client.open_stream(4UL))
+  client.write(0UL, b"SUBSCRIBE", fin=true)
+  client.write(4UL, b"", fin=true)
+  exchange(client, server, WALL, 2000L)
+  assert_eq(conn.read(0UL), b"SUBSCRIBE")
+  assert_true(conn.finished(0UL))
+  assert_true(conn.take_events().contains(Readable(4UL)))
+  assert_true(conn.finished(4UL))
+  assert_eq(closed_with(conn), 0UL)
+}

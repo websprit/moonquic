@@ -233,10 +233,13 @@ fn Sender::hold(self : Sender, id : UInt64) -> Held {
 }
 
 ///|
-/// A bidi send half that was opened and is no longer held has already
-/// been acknowledged or reset. This includes a STOP before the first write.
+/// A reservation from Client::open_stream has a scheduler entry but
+/// no held bytes yet. A retired bidi retains only its opened marker.
 fn Sender::bidi_retired(self : Sender, id : UInt64) -> Bool {
-  @stream.is_bidi(id) && self.sched.opened(id) && !self.held.contains(id)
+  @stream.is_bidi(id) &&
+  self.sched.opened(id) &&
+  !self.held.contains(id) &&
+  !self.sched.streams.contains(id)
 }
 
 ///|

@@ -1489,7 +1489,9 @@ pub fn Client::open_stream(self : Client, id : UInt64) -> Bool {
   guard @stream.is_local(id, server=false) && @stream.is_bidi(id) else {
     return false
   }
-  self.sender.sched.queue(id, 0UL)
+  if !self.sender.sched.opened(id) {
+    self.sender.sched.queue(id, 0UL)
+  }
   true
 }
 

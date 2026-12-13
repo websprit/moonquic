@@ -545,6 +545,7 @@ pub fn[A] Session::install_app_keys(Self[A], Bytes, Bytes) -> Unit
 pub fn[A] Session::install_handshake_keys(Self[A], Bytes, Bytes) -> Unit
 pub fn[A] Session::install_zero_rtt(Self[A], @crypto.Keys) -> Unit
 pub fn[A] Session::largest_acked(Self[A], Level) -> Int64?
+pub fn[A] Session::max_server_bidi(Self[A]) -> UInt64
 pub fn[A] Session::negotiated_version(Self[A]) -> UInt32
 pub fn[A] Session::open_uni(Self[A]) -> UInt64
 pub fn[A] Session::packets_received(Self[A]) -> Int32

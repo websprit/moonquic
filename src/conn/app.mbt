@@ -94,6 +94,14 @@ pub fn[A] Session::buffered(self : Session[A], id : UInt64) -> UInt64 {
 }
 
 ///|
+/// Cumulative limit for server-initiated bidirectional streams. Before
+/// opening stream `4*n + 1`, the application's allocator must check this
+/// count exceeds `n`. Zero means the peer has granted no credit yet.
+pub fn[A] Session::max_server_bidi(self : Session[A]) -> UInt64 {
+  self.peer_max_bidi
+}
+
+///|
 /// A new unidirectional stream from this server (RFC 9000 §2.1).
 pub fn[A] Session::open_uni(self : Session[A]) -> UInt64 {
   let id = self.next_uni * 4UL + 3UL

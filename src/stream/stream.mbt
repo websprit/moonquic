@@ -1008,6 +1008,9 @@ pub struct Scheduler {
   streams : Map[UInt64, Out]
   order : Array[UInt64]
   mut cursor : Int32
+  // A priority turn must not move the ordinary round-robin cursor. The
+  // sender periodically uses that cursor to service lower priority streams.
+  priv mut priority_cursor : Int32
   // Open streams can be idle for a long time between writes. Count each
   // stream with data or a FIN once, even when it has no byte credit yet.
   priv mut queued : Int32
@@ -1026,6 +1029,7 @@ pub fn Scheduler::new(budget : Budget, frame~ : UInt64 = frame) -> Scheduler {
     streams: Map([]),
     order: [],
     cursor: 0,
+    priority_cursor: 0,
     queued: 0,
     frame,
     opened: Set([]),
@@ -1085,6 +1089,12 @@ fn Scheduler::retire(self : Scheduler, id : UInt64) -> Unit {
   }
   if self.cursor >= self.order.length() {
     self.cursor = 0
+  }
+  if self.priority_cursor > at {
+    self.priority_cursor -= 1
+  }
+  if self.priority_cursor >= self.order.length() {
+    self.priority_cursor = 0
   }
 }
 
@@ -1155,33 +1165,45 @@ pub fn Scheduler::next(self : Scheduler) -> Chunk? raise Refused {
     guard out.has_pending() else { continue }
     let window = self.budget.available(id)
     let take = min(min(out.pending, window), self.frame)
-    if take > 0UL {
-      let last = take == out.pending && out.fin_queued && !out.fin_sent
-      self.budget.spend(id, take)
-      let chunk = { stream: id, offset: out.offset, length: take, fin: last, }
-      out.offset += take
-      out.pending -= take
-      if out.pending == 0UL {
-        self.queued -= 1
-      }
-      if last {
-        out.fin_sent = true
-      }
-      self.cursor = (at + 1) % n
-      if last {
-        self.retire(id)
-      }
-      return Some(chunk)
-    }
-    if out.pending == 0UL && out.fin_queued && !out.fin_sent {
-      self.queued -= 1
-      out.fin_sent = true
-      self.cursor = (at + 1) % n
-      self.retire(id)
-      return Some({ stream: id, offset: out.offset, length: 0UL, fin: true, })
+    if take > 0UL || out.pending == 0UL {
+      return Some(self.take_chunk(at, out, take, prioritized=false))
     }
   }
   None
+}
+
+///|
+/// Commit a decision after checking the selected stream's window. A lone
+/// FIN consumes no byte credit, even if the connection window is closed.
+fn Scheduler::take_chunk(
+  self : Scheduler,
+  at : Int32,
+  out : Out,
+  take : UInt64,
+  prioritized~ : Bool,
+) -> Chunk raise Refused {
+  let id = self.order[at]
+  let last = take == out.pending && out.fin_queued && !out.fin_sent
+  if take > 0UL {
+    self.budget.spend(id, take)
+  }
+  let chunk = { stream: id, offset: out.offset, length: take, fin: last, }
+  out.offset += take
+  out.pending -= take
+  if out.pending == 0UL {
+    self.queued -= 1
+  }
+  let next = (at + 1) % self.order.length()
+  if prioritized {
+    self.priority_cursor = next
+  } else {
+    self.cursor = next
+  }
+  if last {
+    out.fin_sent = true
+    self.retire(id)
+  }
+  chunk
 }
 
 ///|

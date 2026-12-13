@@ -247,6 +247,7 @@ pub struct Session[A] {
   priv mut handshake_gone : Bool
   priv mut confirmed : Bool
   priv mut next_uni : UInt64
+  priv mut peer_max_bidi : UInt64
   path : Path
   mut zero_rtt_rx : @crypto.Keys?
   priv mut moved : Moved[A]?
@@ -362,6 +363,7 @@ fn[A] Session::new(
     handshake_gone: false,
     confirmed: false,
     next_uni: 0UL,
+    peer_max_bidi: 0UL,
     path: Path::new(),
     moved: None,
     probes: [],
@@ -558,6 +560,9 @@ pub fn[A] Session::apply_peer_params(
   // every stream, delivered the moment the handshake carries them.
   self.sender.on_max_data(peer.data)
   self.sender.on_max_server_uni(peer.streams_uni)
+  if peer.streams_bidi > self.peer_max_bidi {
+    self.peer_max_bidi = peer.streams_bidi
+  }
   // RFC 9221 §3: the peer's max_datagram_frame_size is how large a DATAGRAM frame it will
   // accept; zero means it accepts none.
   self.sender.on_peer_datagram(peer.datagram_frame)
@@ -1137,8 +1142,15 @@ fn[A] Session::on_frames(
         return
       }
       MaxData(v) => self.sender.on_max_data(v)
-      MaxStreamData(id~, max~) => self.sender.on_max_stream_data(id, max)
+      MaxStreamData(id~, max~) =>
+        if accept_bidi_control(self.streams, id) {
+          self.sender.on_max_stream_data(id, max)
+        }
       MaxStreams(bidi=false, max~) => self.sender.on_max_server_uni(max)
+      MaxStreams(bidi=true, max~) =>
+        if max > self.peer_max_bidi {
+          self.peer_max_bidi = max
+        }
       Stream(id~, offset~, fin~, data~) if live =>
         self.on_stream(level, id, offset, data, fin, now)
       ResetStream(id~, error_code~, final_size~) if live => {
@@ -1148,7 +1160,7 @@ fn[A] Session::on_frames(
         self.events.push(Reset(id, error_code))
       }
       StopSending(id~, error_code~) if live =>
-        self.events.push(Stopped(id, error_code))
+        self.sender.on_stop_sending(self.streams, self.events, id, error_code)
       @frame.Datagram(data~) =>
         // RFC 9221 §5: a DATAGRAM frame outside 0-RTT/1-RTT, or one we never said we
         // would receive, is a connection error.

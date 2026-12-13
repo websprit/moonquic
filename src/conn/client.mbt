@@ -1411,10 +1411,14 @@ fn Client::on_app_frames(
       NewConnectionId(seq~, retire_prior_to~, conn_id~, reset_token~) =>
         self.on_new_id(seq, retire_prior_to, conn_id, reset_token)
       MaxData(v) => self.sender.on_max_data(v)
-      MaxStreamData(id~, max~) => self.sender.on_max_stream_data(id, max)
+      MaxStreamData(id~, max~) =>
+        if accept_bidi_control(self.streams, id) {
+          self.sender.on_max_stream_data(id, max)
+        }
       ResetStream(id~, error_code~, ..) =>
         self.events.push(Reset(id, error_code))
-      StopSending(id~, error_code~) => self.events.push(Stopped(id, error_code))
+      StopSending(id~, error_code~) =>
+        self.sender.on_stop_sending(self.streams, self.events, id, error_code)
       // The peer's side of the path bookkeeping (draft-ietf-quic-multipath §3, §4): the id to
       // address a further path by, the room it offers for more paths, and its word on each one.
       // They arrive before anything has been sent on the path they name, which is what they are
@@ -1485,7 +1489,9 @@ pub fn Client::open_stream(self : Client, id : UInt64) -> Bool {
   guard @stream.is_local(id, server=false) && @stream.is_bidi(id) else {
     return false
   }
-  self.sender.sched.queue(id, 0UL)
+  if !self.sender.sched.opened(id) {
+    self.sender.sched.queue(id, 0UL)
+  }
   true
 }
 

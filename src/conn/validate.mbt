@@ -230,9 +230,17 @@ fn frame_fault(
       // §19.8: a peer's STREAM on a stream this end opened is only allowed on a bidirectional
       // one this end has already created — a unidirectional one it never writes on, and a
       // bidirectional one does not exist for the peer until this end opens it.
-      if @stream.is_local(id, server=standing.server) &&
-        (!@stream.is_bidi(id) || !standing.sched.opened(id)) {
-        Some({ code: stream_state_error, reason: b"STREAM on a local stream", })
+      if @stream.is_local(id, server=standing.server) {
+        if @stream.is_bidi(id) && standing.sched.opened(id) {
+          // A reply uses an existing local stream. Our advertised
+          // MAX_STREAMS only limits streams initiated by the peer.
+          None
+        } else {
+          Some({
+            code: stream_state_error,
+            reason: b"STREAM on a local stream",
+          })
+        }
       } else {
         stream_limit(id, standing)
       }
@@ -247,10 +255,15 @@ fn frame_fault(
       } else {
         None
       }
+    StopSending(id~, ..) | MaxStreamData(id~, ..) if @stream.is_bidi(id) &&
+      !@stream.is_local(id, server=standing.server) =>
+      // §3.2: either frame can be the first mention of a peer bidi.
+      // Check the same stream count as STREAM, even in the same packet.
+      stream_limit(id, standing)
     StopSending(id~, ..)
     | MaxStreamData(id~, ..)
     | StreamDataBlocked(id~, ..) =>
-      // §19.5, §19.10, §19.13: these name a stream this end sends on, and one that exists.
+      // §19.5 and §19.10 forbid an unopened local or receive-only stream.
       if !@stream.is_writable(id, server=standing.server) {
         Some({
           code: stream_state_error,

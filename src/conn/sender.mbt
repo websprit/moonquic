@@ -51,6 +51,9 @@ priv struct Held {
   mut unacked : UInt64
   mut end : UInt64
   mut finished : Bool
+  // A separate FIN carries no bytes. ACKs for all payload ranges alone
+  // cannot retire its priority or prevent a later reset from cancelling it.
+  mut fin_acked : Bool
 }
 
 ///|
@@ -120,6 +123,12 @@ pub struct Sender {
   priv late : Array[LateReceipt]
   priv mut late_from : Int64
   priv retransmit : Array[Reliable[@stream.Chunk]]
+  // Only streams with a nonzero priority need an entry, through FIN
+  // acknowledgement or reset. The fair interval belongs to the connection
+  // so repeated short-lived priorities cannot starve untagged work.
+  priv mut priorities : Map[UInt64, Int32]?
+  priv mut priority_turn : Int32
+  priv mut stream_observer : ((UInt64, UInt64, Int32, Bool, Bool) -> Unit)?
   /// Datagrams queued for the next 1-RTT packet. They are never re-queued: RFC 9221 makes
   /// them unreliable, so a lost one is simply lost.
   priv datagrams : Array[Bytes]
@@ -167,6 +176,9 @@ pub fn Sender::new(
     late: [],
     late_from: 0L,
     retransmit: [],
+    priorities: None,
+    priority_turn: 0,
+    stream_observer: None,
     datagrams: [],
     datagram_max: 0UL,
     max_datagram: max_datagram_size,
@@ -202,17 +214,39 @@ pub fn Sender::advance_past(self : Sender, pn : Int64) -> Unit {
 }
 
 ///|
-/// Queue `bytes` of application data to send on stream `id`, after anything queued before.
-pub fn Sender::queue_stream(self : Sender, id : UInt64, bytes : Bytes) -> Unit {
-  guard bytes.length() > 0 else { return }
-  let held = match self.held.get(id) {
+/// Retain a sending stream until the peer has both the bytes and the FIN.
+fn Sender::hold(self : Sender, id : UInt64) -> Held {
+  match self.held.get(id) {
     Some(h) => h
     None => {
-      let h : Held = { parts: [], unacked: 0UL, end: 0UL, finished: false, }
+      let h : Held = {
+        parts: [],
+        unacked: 0UL,
+        end: 0UL,
+        finished: false,
+        fin_acked: false,
+      }
       self.held[id] = h
       h
     }
   }
+}
+
+///|
+/// A reservation from Client::open_stream has a scheduler entry but
+/// no held bytes yet. A retired bidi retains only its opened marker.
+fn Sender::bidi_retired(self : Sender, id : UInt64) -> Bool {
+  @stream.is_bidi(id) &&
+  self.sched.opened(id) &&
+  !self.held.contains(id) &&
+  !self.sched.streams.contains(id)
+}
+
+///|
+/// Queue `bytes` of application data to send on stream `id`, after anything queued before.
+pub fn Sender::queue_stream(self : Sender, id : UInt64, bytes : Bytes) -> Unit {
+  guard bytes.length() > 0 && !self.bidi_retired(id) else { return }
+  let held = self.hold(id)
   let size = bytes.length().to_uint64()
   held.parts.push({ offset: held.end, bytes, live: size, })
   held.end = held.end + size
@@ -244,16 +278,13 @@ fn Sender::on_max_server_uni(self : Sender, limit : UInt64) -> Unit {
       return true
     }
     match pending {
-      Write =>
-        match self.held.get(id) {
-          Some(held) => {
-            self.sched.queue(id, held.end)
-            if held.finished {
-              self.sched.queue_fin(id)
-            }
-          }
-          None => self.sched.queue_fin(id)
+      Write => {
+        let held = self.held[id]
+        self.sched.queue(id, held.end)
+        if held.finished {
+          self.sched.queue_fin(id)
         }
+      }
       Reset(code) =>
         self.queue_control(ResetStream(id~, error_code=code, final_size=0UL))
     }
@@ -297,13 +328,12 @@ pub fn Sender::pending_datagrams(self : Sender) -> Int32 {
 ///|
 /// Mark stream `id` finished.
 pub fn Sender::queue_fin(self : Sender, id : UInt64) -> Unit {
+  guard !self.bidi_retired(id) else { return }
+  self.hold(id).finished = true
   if self.uni_blocked(id) {
     self.pending_uni[id] = Write
   } else {
     self.sched.queue_fin(id)
-  }
-  if self.held.get(id) is Some(held) {
-    held.finished = true
   }
 }
 
@@ -333,15 +363,22 @@ pub fn Sender::on_max_stream_data(
 /// Stop sending on stream `id`: nothing queued or lost on it goes out from now on, and a
 /// RESET_STREAM tells the peer where it ended.
 pub fn Sender::abandon(self : Sender, id : UInt64, code : UInt64) -> Unit {
+  self.clear_priority(id)
   if self.pending_uni.contains(id) {
     self.held.remove(id)
     self.pending_uni[id] = Reset(code)
     return
   }
-  guard self.held.get(id) is Some(held) else { return }
-  self.held.remove(id)
+  guard self.held.remove_and_get(id) is Some(_) else { return }
+  // RFC 9000 §4.5: a reset consumes the stream's final size against MAX_DATA.
+  // Charge only scheduled bytes, never unsent writes or retransmissions.
+  // Stream credit retains this offset after FIN retires the scheduler entry.
+  let final_size = match self.sched.budget.streams.get(id) {
+    Some(credit) => credit.sent()
+    None => 0UL
+  }
   self.sched.cancel(id)
-  self.queue_control(ResetStream(id~, error_code=code, final_size=held.end))
+  self.queue_control(ResetStream(id~, error_code=code, final_size~))
 }
 
 ///|
@@ -392,17 +429,56 @@ fn Sender::chunk_bytes(self : Sender, send : @stream.Chunk) -> Bytes {
 }
 
 ///|
-/// The next piece of stream data to send, skipping what belongs to a stream since abandoned. What
-/// was lost goes oldest first, since that is what the peer's reassembly is waiting on.
+/// Keep oldest-first retransmission and round robin for all untagged
+/// connections. Probes always use the original recovery order too.
 fn Sender::next_chunk(self : Sender) -> Reliable[@stream.Chunk]? raise {
+  if self.probes == 0 && self.priorities is Some(priorities) {
+    let next = self.prioritized_chunk(priorities)
+    if next is Some(_) {
+      self.priority_turn = (self.priority_turn + 1) % 8
+    }
+    return next
+  }
   while self.retransmit.length() > 0 {
     let chunk = self.retransmit.remove(0)
-    if chunk.state is Queued &&
-      (self.held.contains(chunk.value.stream) || chunk.value.length == 0UL) {
+    if self.can_repeat(chunk) {
+      self.observe_stream(chunk.value, true)
       return Some(chunk)
     }
   }
-  self.sched.next().map(chunk => { value: chunk, state: Queued, })
+  guard self.sched.next() is Some(chunk) else { return None }
+  Some(self.fresh_chunk(chunk))
+}
+
+///|
+fn Sender::can_repeat(self : Sender, chunk : Reliable[@stream.Chunk]) -> Bool {
+  chunk.state is Queued && self.held.contains(chunk.value.stream)
+}
+
+///|
+fn Sender::fresh_chunk(
+  self : Sender,
+  chunk : @stream.Chunk,
+) -> Reliable[@stream.Chunk] {
+  self.observe_stream(chunk, false)
+  { value: chunk, state: Queued, }
+}
+
+///|
+fn Sender::observe_stream(
+  self : Sender,
+  chunk : @stream.Chunk,
+  repeat : Bool,
+) -> Unit {
+  if self.stream_observer is Some(observe) {
+    observe(
+      chunk.stream,
+      chunk.offset,
+      chunk.length.to_int(),
+      chunk.fin,
+      repeat,
+    )
+  }
 }
 
 ///|
@@ -566,8 +642,12 @@ fn Sender::settle(self : Sender, carried : Carried) -> Unit {
     while held.parts.length() > 0 && held.parts[0].live == 0UL {
       held.parts.remove(0) |> ignore
     }
-    if held.finished && held.parts.length() == 0 {
+    if chunk.fin {
+      held.fin_acked = true
+    }
+    if held.fin_acked && held.parts.length() == 0 {
       self.held.remove(chunk.stream)
+      self.clear_priority(chunk.stream)
     }
   }
 }

@@ -1,19 +1,19 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "moonbitstack/moonquic/conn"
+package "websprit/moonquic/conn"
 
 import {
   "moonbitlang/core/debug",
   "moonbitstack/mooncrypt/spec",
-  "moonbitstack/moonquic/crypto",
-  "moonbitstack/moonquic/frame",
-  "moonbitstack/moonquic/packet",
-  "moonbitstack/moonquic/recovery",
-  "moonbitstack/moonquic/stream",
   "moonbitstack/moontls/alert",
   "moonbitstack/moontls/ext",
   "moonbitstack/moontls/hs",
   "moonbitstack/moontls/msg",
   "moonbitstack/moontls/tls",
+  "websprit/moonquic/crypto",
+  "websprit/moonquic/frame",
+  "websprit/moonquic/packet",
+  "websprit/moonquic/recovery",
+  "websprit/moonquic/stream",
 }
 
 // Values

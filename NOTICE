@@ -1,0 +1,11 @@
+MoonQUIC for LunaCast
+
+Based on MoonQUIC by Leo Cheng, copyright 2026 Leo Cheng.
+Upstream source: https://github.com/moonbitstack/moonquic
+Upstream revision: e6d99a8034846774331316f154ba7fb39307e458
+License: Apache License, Version 2.0 (see LICENSE).
+
+The websprit fork modifies connection scheduling, stream priorities, ACK and
+loss recovery, congestion control, packet protection hooks and related tests.
+The fork uses the websprit/moonquic module path and its own release metadata.
+Source: https://github.com/websprit/moonquic/tree/lunacast-mooncakes

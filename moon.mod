@@ -1,10 +1,10 @@
-name = "moonbitstack/moonquic"
+name = "websprit/moonquic"
 
 version = "0.4.2"
 
 readme = "README.md"
 
-repository = "https://github.com/moonbitstack/moonquic"
+repository = "https://github.com/websprit/moonquic"
 
 license = "Apache-2.0"
 
@@ -47,7 +47,7 @@ keywords = [
   "moonbit",
 ]
 
-description = "QUIC transport for MoonBit."
+description = "MoonQUIC fork with stream priorities, feedback scheduling and congestion control for LunaCast."
 
 import {
   "moonbitstack/moontls@0.10.5",

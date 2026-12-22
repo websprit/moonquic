@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // What a peer may put in a packet, and what it may not (RFC 9000 §12.4, §13.1, §18.2, §19).
 // A connection that reads a frame it should not have is expected to close, not to drop the

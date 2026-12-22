@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // A client connection (RFC 9000 §7, §10; RFC 9001 §4, §6): the counterpart of `Server`. It
 // drives moontls's QUIC client, splits the ClientHello across as many Initial packets as it

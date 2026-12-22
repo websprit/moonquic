@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // Multipath, second stage: each path numbers its packets on its own, is acknowledged on its own,
 // and recovers on its own (draft-ietf-quic-multipath §2.3, §4.1, §5.4).

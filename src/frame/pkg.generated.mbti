@@ -1,5 +1,5 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "moonbitstack/moonquic/frame"
+package "websprit/moonquic/frame"
 
 import {
   "moonbitlang/core/debug",

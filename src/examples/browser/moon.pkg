@@ -1,10 +1,11 @@
+// Modified by websprit for LunaCast. See NOTICE.
 pkgtype(kind: "foreign_library")
 
 supported_targets = "js"
 
 import {
-  "moonbitstack/moonquic/conn",
-  "moonbitstack/moonquic/frame",
-  "moonbitstack/moonquic/packet",
-  "moonbitstack/moonquic/crypto",
+  "websprit/moonquic/conn",
+  "websprit/moonquic/frame",
+  "websprit/moonquic/packet",
+  "websprit/moonquic/crypto",
 }

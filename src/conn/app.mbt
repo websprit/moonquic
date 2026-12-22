@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // What an application sees of a connection: events to read off, and streams to read and write.
 // A stream's credit goes back to the peer as the application reads, so a slow reader slows its

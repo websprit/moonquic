@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // BBR (Bottleneck Bandwidth and Round-trip propagation time): the window is the path's
 // bandwidth-delay product times a gain that walks through startup, drain, probe-bandwidth

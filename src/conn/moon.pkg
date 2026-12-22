@@ -1,3 +1,4 @@
+// Modified by websprit for LunaCast. See NOTICE.
 // A QUIC connection, RFC 9000 §7, §12.3 and §18:
 // https://www.rfc-editor.org/rfc/rfc9000#section-7
 //
@@ -12,11 +13,11 @@
 import {
   "moonbitstack/moonvar/quic",
   "moonbitstack/moonvar/fixed",
-  "moonbitstack/moonquic/frame",
-  "moonbitstack/moonquic/packet",
-  "moonbitstack/moonquic/crypto",
-  "moonbitstack/moonquic/recovery",
-  "moonbitstack/moonquic/stream",
+  "websprit/moonquic/frame",
+  "websprit/moonquic/packet",
+  "websprit/moonquic/crypto",
+  "websprit/moonquic/recovery",
+  "websprit/moonquic/stream",
   "moonbitstack/moontls/keys",
   "moonbitstack/moontls/msg",
   "moonbitstack/moontls/ext",

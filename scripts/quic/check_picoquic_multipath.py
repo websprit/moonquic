@@ -42,7 +42,7 @@ def client_binary(named):
     for suffix in ("", ".exe"):
         found = (
             ROOT
-            / "_build/native/debug/build/moonbitstack/moonquic-integration/client"
+            / "_build/native/debug/build/websprit/moonquic-integration/client"
             / f"client{suffix}"
         )
         if found.exists():

@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // Many client connections on one socket (RFC 9000 §5.2): a datagram names the connection it
 // belongs to in its Destination Connection ID, and that is the whole of the routing. A short

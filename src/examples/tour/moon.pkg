@@ -1,9 +1,10 @@
+// Modified by websprit for LunaCast. See NOTICE.
 import {
   "moonbitstack/moonvar/quic",
-  "moonbitstack/moonquic/frame",
-  "moonbitstack/moonquic/packet",
-  "moonbitstack/moonquic/crypto",
-  "moonbitstack/moonquic/conn",
+  "websprit/moonquic/frame",
+  "websprit/moonquic/packet",
+  "websprit/moonquic/crypto",
+  "websprit/moonquic/conn",
 }
 
 pkgtype(kind: "executable")

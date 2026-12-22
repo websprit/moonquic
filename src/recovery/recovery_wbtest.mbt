@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // RFC 9002's own arithmetic, worked out by hand in the comments so a failure says which
 // step of §5.3, §6.1 or §7 moved. Microseconds throughout, bytes for sizes.

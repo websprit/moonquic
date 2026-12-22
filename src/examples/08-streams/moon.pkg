@@ -1,5 +1,6 @@
+// Modified by websprit for LunaCast. See NOTICE.
 import {
-  "moonbitstack/moonquic/stream",
+  "websprit/moonquic/stream",
 }
 
 pkgtype(kind: "executable")

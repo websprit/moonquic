@@ -1,15 +1,15 @@
-name = "moonbitstack/moonquic-integration"
+name = "websprit/moonquic-integration"
 
 version = "0.0.0"
 
-repository = "https://github.com/moonbitstack/moonquic"
+repository = "https://github.com/websprit/moonquic"
 
 license = "Apache-2.0"
 
 description = "UDP peers that run moonquic against other QUIC implementations."
 
 import {
-  "moonbitstack/moonquic@0.4.1",
+  "websprit/moonquic@0.4.2",
   "moonbitstack/moonnet@0.2.2",
   "moonbitstack/moonvar@0.3.2",
   "moonbitstack/moontls@0.10.5",

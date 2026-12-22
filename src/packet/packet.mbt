@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // QUIC long packet headers (RFC 9000 §17.2). Long headers carry the handshake
 // packets (Initial, 0-RTT, Handshake, Retry): they are fully self-describing —

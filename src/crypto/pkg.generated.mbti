@@ -1,5 +1,5 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "moonbitstack/moonquic/crypto"
+package "websprit/moonquic/crypto"
 
 import {
   "moonbitlang/core/debug",

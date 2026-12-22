@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // Moving a connection to another address (RFC 9000 §8.2, §9). A UDP source address proves nothing
 // and a connection id is in the clear, so a connection moves only for a packet that authenticated,

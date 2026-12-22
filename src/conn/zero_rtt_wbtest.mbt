@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // 0-RTT at the transport layer (RFC 9000 §12.5, RFC 9001 §5.2): the early traffic secret
 // expands to packet keys, a 0-RTT packet seals and opens under them, and a server takes its

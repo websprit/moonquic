@@ -1,9 +1,9 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "moonbitstack/moonquic/recovery"
+package "websprit/moonquic/recovery"
 
 import {
   "moonbitlang/core/debug",
-  "moonbitstack/moonquic/frame",
+  "websprit/moonquic/frame",
 }
 
 // Values

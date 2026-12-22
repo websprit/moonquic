@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // The library client's handshake: a first flight that splits across Initial packets when the
 // hello is large, the server reassembling that flight, and a full handshake against a real

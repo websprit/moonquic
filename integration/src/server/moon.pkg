@@ -1,3 +1,4 @@
+// Modified by websprit for LunaCast. See NOTICE.
 // A QUIC server over UDP, for the scripts under `scripts/quic/` to point another implementation
 // at. Datagram sockets exist on the native backend only, so this package does too.
 pkgtype(kind: "executable")
@@ -5,8 +6,8 @@ pkgtype(kind: "executable")
 supported_targets = "native"
 
 import {
-  "moonbitstack/moonquic/conn",
-  "moonbitstack/moonquic/packet",
+  "websprit/moonquic/conn",
+  "websprit/moonquic/packet",
   "moonbitstack/moonnet/udp",
   "moonbitstack/moontls/tls",
   "moonbitstack/mooncred/x509",

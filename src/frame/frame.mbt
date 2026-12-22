@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // QUIC frames (RFC 9000 §19) — the content carried inside a packet's payload. Each
 // frame starts with a varint type; its fields are varints too, except the fixed-width

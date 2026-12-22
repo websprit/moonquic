@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // RFC 9368's compatible version negotiation on a server. The client's first flight names the
 // version it was sent in and the versions that flight can be converted into; a server reads

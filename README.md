@@ -1,4 +1,10 @@
-# moonquic
+# MoonQUIC for LunaCast
+
+[`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic) is the Apache-2.0 fork used by [LunaCast](https://github.com/websprit/LunaCast). It extends [upstream MoonQUIC 0.4.2](https://github.com/moonbitstack/moonquic/tree/e6d99a8034846774331316f154ba7fb39307e458) with per-stream priorities, application packet protection hooks, congestion-control selection and sender wakeups. The fork has its own release history and module path. See the [source branch](https://github.com/websprit/moonquic/tree/lunacast-mooncakes) for the exact interfaces and tests.
+
+Run `moon add websprit/moonquic` and import packages such as `"websprit/moonquic/conn"` in `moon.pkg`. Keep the same module path for all QUIC types passed between packages.
+
+## Upstream documentation
 
 <p>
   <a href="https://moonbitstack.github.io/moonquic/"><b>Home</b></a> ·

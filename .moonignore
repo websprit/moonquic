@@ -1,10 +1,16 @@
-# `.gitignore` keeps `!.git*` so that .gitignore, .github and .gitattributes stay
-# tracked; that same negation would otherwise pull the whole `.git` directory —
-# object database included — into the published tarball.
-.git/
-_build/
-target/
-integration/
-
-# Examples are read in the repository and run in CI; they do not ship.
-src/examples/
+# Only the six library packages and the release metadata belong in the ZIP.
+*
+!/LICENSE
+!/NOTICE
+!/README.md
+!/moon.mod
+!/src/
+!/src/conn/
+!/src/crypto/
+!/src/frame/
+!/src/packet/
+!/src/recovery/
+!/src/stream/
+!/src/*/moon.pkg
+!/src/*/pkg.generated.mbti
+!/src/*/*.mbt

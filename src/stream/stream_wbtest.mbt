@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // RFC 9000 §2, §3 and §4, one section at a time: the ID bits, both state
 // machines, reassembly, flow control, the stream quota and the scheduler.

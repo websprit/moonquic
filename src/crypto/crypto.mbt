@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 ///|
 /// The cipher a packet is protected with (RFC 9001 §5.1, §5.3, §5.4.3): how many bytes

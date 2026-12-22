@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // Connection migration and stateless reset at the server's edge (RFC 9000 §9, §10.3), driven
 // through the real handshake harness.

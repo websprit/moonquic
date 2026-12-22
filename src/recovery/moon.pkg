@@ -1,3 +1,4 @@
+// Modified by websprit for LunaCast. See NOTICE.
 // QUIC loss detection and congestion control, RFC 9002:
 // https://www.rfc-editor.org/rfc/rfc9002
 //
@@ -8,6 +9,6 @@
 // It holds no clock: every entry point takes `now` in microseconds, so a test drives it
 // with whatever times it likes and a connection drives it with the real one.
 import {
-  "moonbitstack/moonquic/frame",
+  "websprit/moonquic/frame",
   "moonbitlang/core/math",
 }

@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // Resumption: what a client keeps from one connection, and what the next one may spend before the
 // handshake answers (RFC 9000 §7.4.1).

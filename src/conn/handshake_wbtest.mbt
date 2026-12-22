@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // A real TLS 1.3 handshake against `Endpoint::server`: the client below is moontls's QUIC client
 // over packets built with this library's own sealing functions.

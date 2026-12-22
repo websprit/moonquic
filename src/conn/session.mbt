@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // A QUIC server's connection table and event loop (RFC 9000 §5.2, §8.1, §10, §14.1). Every
 // piece below this file is a pure function — the packet protection, the frame codec, the

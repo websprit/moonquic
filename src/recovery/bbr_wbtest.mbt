@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // BBR's model: the window is the bandwidth-delay product times a gain, and loss is not the
 // signal. These check the model is what sizes the window, that a loss leaves it alone, and

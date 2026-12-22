@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // What turns a connection with a TLS server into a real one (RFC 9001 §4): CRYPTO bytes go to
 // `@tls.Conn`, and what it asks for comes back as keys to install and bytes to send. Datagrams are

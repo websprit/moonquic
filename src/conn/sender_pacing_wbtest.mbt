@@ -1,5 +1,6 @@
 // Copyright 2026 Leo Cheng
 // SPDX-License-Identifier: Apache-2.0
+// Modified by websprit for LunaCast. See NOTICE.
 
 // Pacing (RFC 9002 §7.7) as the send loop applies it: a window goes out over the round trip
 // rather than all at once.

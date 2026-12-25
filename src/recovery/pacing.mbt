@@ -15,13 +15,13 @@ let burst : Int64 = 10
 ///|
 /// A token bucket over bytes, at a rate in bytes per microsecond. A rate of zero means the
 /// connection is not paced and everything is allowed.
-pub struct Pacer {
-  priv mut tokens : Double
+struct Pacer {
+  mut tokens : Double
   /// When the bucket was last brought up to date.
-  priv mut at : Int64
-  priv mut rate : Double
-  priv burst : Double
-  priv mut started : Bool
+  mut at : Int64
+  mut rate : Double
+  burst : Double
+  mut started : Bool
 }
 
 ///|

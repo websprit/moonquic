@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/moonquic/recovery"
 
 import {
@@ -130,9 +130,7 @@ pub fn NewReno::ssthresh(Self) -> Int64
 pub fn NewReno::window(Self) -> Int64
 pub impl Control for NewReno
 
-pub struct Pacer {
-  // private fields
-}
+type Pacer
 pub fn Pacer::allow(Self, Int64, Int64) -> Bool
 pub fn Pacer::new(burst_bytes? : Int64) -> Self
 pub fn Pacer::next_at(Self, Int64, Int64) -> Int64?

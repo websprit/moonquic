@@ -203,12 +203,15 @@ pub struct Flight {
   mut packets : Array[Sent]
   mut largest_acked : Int64
   priv mut ordered : Bool
+  // Only populated during a learned reordering interval. Keep the extra
+  // state off the per-packet allocation path for ordinary traffic.
+  priv retry : Map[Int64, Bool]
 }
 
 ///|
 /// A fresh flight, with nothing outstanding.
 pub fn Flight::new() -> Flight {
-  { packets: [], largest_acked: -1L, ordered: true, }
+  { packets: [], largest_acked: -1L, ordered: true, retry: {}, }
 }
 
 ///|
@@ -251,6 +254,8 @@ fn Flight::remove_through(
         a[write] = p
       }
       write += 1
+    } else if !self.retry.is_empty() {
+      self.retry.remove(p.pn)
     }
     read += 1
   }
@@ -304,6 +309,17 @@ pub fn Flight::lost(
   packets~ : Int64,
   time~ : Int64,
 ) -> Array[Sent] {
+  self.lost_after(now, packets, time, time)
+}
+
+///|
+fn Flight::lost_after(
+  self : Flight,
+  now : Int64,
+  packets : Int64,
+  time : Int64,
+  retry_delay : Int64,
+) -> Array[Sent] {
   let lost : Array[Sent] = []
   let limit = if packets < 0L {
     0x7FFF_FFFF_FFFF_FFFFL
@@ -313,7 +329,15 @@ pub fn Flight::lost(
   self.remove_through(limit, p => {
     let by_order = self.largest_acked >= 0L &&
       self.largest_acked - p.pn >= packets
-    let by_time = self.largest_acked > p.pn && now - p.at >= time
+    let by_time = self.largest_acked > p.pn &&
+      (
+        now - p.at >= time ||
+        (
+          retry_delay < time &&
+          now - p.at >= retry_delay &&
+          self.retry.contains(p.pn)
+        )
+      )
     if by_order || by_time {
       lost.push(p)
       true
@@ -589,6 +613,7 @@ pub fn State::new(policy~ : Policy = policy, control? : &Control) -> State {
 pub fn State::on_new_path(self : State) -> Unit {
   self.rtt.reset()
   self.control.on_new_path()
+  self.flight.retry.clear()
   self.reorder_until = -1L
   self.pto_count = 0
 }
@@ -641,6 +666,33 @@ pub fn State::on_sent(
   self.flight.on_sent(pn, at~, size~)
   self.control.on_sent(size)
   self.last_sent = at
+}
+
+///|
+/// Record a retransmitted STREAM packet instead of calling `on_sent`.
+/// A prior loss already delayed this byte range. Apply the configured
+/// time threshold to this copy without adding the optional reordering
+/// margin again. Still require a later ACK and retain the learned packet
+/// threshold. Do not use this for new data or probe copies.
+///
+/// ```mbt check
+/// test {
+///   let s = @recovery.State::new()
+///   s.on_stream_retry(10L, at=1000L, size=200L)
+///   assert_eq(s.in_flight(), 200L)
+///   assert_true(s.on_loss_timeout(1000000L) is None)
+/// }
+/// ```
+pub fn State::on_stream_retry(
+  self : State,
+  pn : Int64,
+  at~ : Int64,
+  size~ : Int64,
+) -> Unit {
+  self.on_sent(pn, at~, size~)
+  if at < self.reorder_until && self.flight.retry.length() < 128 {
+    self.flight.retry[pn] = true
+  }
 }
 
 ///|
@@ -703,20 +755,38 @@ pub fn State::on_loss_timeout(self : State, now : Int64) -> Array[Int64]? {
   let first = self.flight.packets[0]
   guard first.pn < self.flight.largest_acked else { return None }
   let delay = self.loss_delay(now)
-  guard now - first.at >= delay else { return None }
-  Some(self.detect_loss(now, delay))
+  // A retry can expire just before a slightly older first transmission.
+  // Keep the O(1) check outside that narrow interval.
+  if now - first.at < delay &&
+    (
+      self.flight.retry.is_empty() ||
+      now - first.at < self.rtt.threshold(policy=self.policy)
+    ) {
+    return None
+  }
+  let lost = self.detect_loss(now, delay)
+  if lost.is_empty() {
+    None
+  } else {
+    Some(lost)
+  }
 }
 
 ///|
 fn State::detect_loss(self : State, now : Int64, delay : Int64) -> Array[Int64] {
-  let lost = self.flight.lost(
+  let lost = self.flight.lost_after(
     now,
-    packets=if now < self.reorder_until {
+    if now < self.reorder_until {
       self.reorder_packets
     } else {
       self.policy.packets
     },
-    time=delay,
+    delay,
+    if self.flight.retry.is_empty() {
+      delay
+    } else {
+      self.rtt.threshold(policy=self.policy)
+    },
   )
   if lost.length() > 0 {
     let mut earliest = lost[0].at
@@ -743,6 +813,7 @@ fn State::detect_loss(self : State, now : Int64, delay : Int64) -> Array[Int64] 
     // two lost packets are the least that can bound such a span.
     if longest > self.rtt.pto(policy=self.policy) * self.policy.persistent {
       self.reorder_until = -1L
+      self.flight.retry.clear()
       self.control.on_persistent()
     }
   }

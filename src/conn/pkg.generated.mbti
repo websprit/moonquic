@@ -167,6 +167,7 @@ pub fn Client::remembered(Self) -> Remembered?
 pub fn Client::send_datagram(Self, Bytes) -> Bool
 pub fn Client::send_on(Self, UInt64, Array[@frame.Frame], Int64) -> Bool
 pub fn Client::server_cid(Self) -> Bytes
+pub fn Client::set_stream_priority(Self, UInt64, Int32) -> Unit
 pub fn Client::suite_code(Self) -> Int32
 pub fn Client::take_datagrams(Self) -> Array[Bytes]
 pub fn Client::take_events(Self) -> Array[Event]
@@ -471,6 +472,7 @@ pub fn Sender::queue_fin(Self, UInt64) -> Unit
 pub fn Sender::queue_stream(Self, UInt64, Bytes) -> Unit
 pub fn Sender::requeue_all(Self) -> Unit
 pub fn Sender::send_wakeup_at(Self, Int64) -> Int64?
+pub fn Sender::set_stream_priority(Self, UInt64, Int32) -> Unit
 pub fn Sender::window(Self) -> Int64
 
 pub struct Server {
@@ -543,6 +545,7 @@ pub fn[A] Session::install_app_keys(Self[A], Bytes, Bytes) -> Unit
 pub fn[A] Session::install_handshake_keys(Self[A], Bytes, Bytes) -> Unit
 pub fn[A] Session::install_zero_rtt(Self[A], @crypto.Keys) -> Unit
 pub fn[A] Session::largest_acked(Self[A], Level) -> Int64?
+pub fn[A] Session::max_server_bidi(Self[A]) -> UInt64
 pub fn[A] Session::negotiated_version(Self[A]) -> UInt32
 pub fn[A] Session::open_uni(Self[A]) -> UInt64
 pub fn[A] Session::packets_received(Self[A]) -> Int32
@@ -563,6 +566,8 @@ pub fn[A] Session::send_datagram(Self[A], Bytes) -> Bool
 pub fn[A] Session::send_level(Self[A]) -> Level
 pub fn[A] Session::send_on(Self[A], UInt64, Array[@frame.Frame], Int64) -> Bool
 pub fn[A] Session::server_name(Self[A]) -> String?
+pub fn[A] Session::set_stream_observer(Self[A], ((UInt64, UInt64, Int32, Bool, Bool) -> Unit)?) -> Unit
+pub fn[A] Session::set_stream_priority(Self[A], UInt64, Int32) -> Unit
 pub fn[A] Session::stop(Self[A], UInt64, UInt64) -> Unit
 pub fn[A] Session::suite_code(Self[A]) -> Int32
 pub fn[A] Session::take_datagrams(Self[A]) -> Array[Bytes]

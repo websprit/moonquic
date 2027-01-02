@@ -280,3 +280,96 @@ test "large flights learn the observed reorder distance without weakening the lo
     assert_eq(state.reorder_until, -1L)
   }
 }
+
+///|
+fn recovery_sample(
+  cc : Bbr,
+  delivered~ : Int64 = 42_000L,
+  lost~ : Int64 = 8400L,
+  elapsed~ : Int64 = 60_000L,
+) -> Unit {
+  cc.on_sent(delivered + lost)
+  cc.on_lost(lost)
+  cc.on_ack_at(delivered, now=cc.sample_at + elapsed)
+}
+
+///|
+fn busy_recovery() -> Bbr {
+  let cc = Bbr::new()
+  cc.on_rtt(sample=60_000L, now=0L)
+  cc.mode = ProbeBw
+  cc.cycle = 2
+  cc.btl_bw = 1.0
+  cc.on_sent(36_000L)
+  cc
+}
+
+///|
+test "ten busy recovery samples can retire a stale peak and re-enable bounded pacing credit" {
+  let cc = busy_recovery()
+  for _ in 0..<9 {
+    recovery_sample(cc)
+    assert_eq(cc.bandwidth(), 1.0)
+    assert_eq(cc.recovery_rate, 0.0)
+  }
+  recovery_sample(cc)
+  assert_eq(cc.bandwidth(), 0.875)
+  assert_eq(cc.pacing_rate(), Some(0.875 + 0.7 / 8.0))
+  assert_eq(cc.window(), cc.target())
+  // Further loss grants a bounded allowance, without growing the model.
+  recovery_sample(cc)
+  assert_eq(cc.pacing_rate(), Some(0.875 + 0.7 / 5.0))
+  assert_eq(cc.bandwidth(), 0.875)
+  cc.on_rtt(sample=100_000L, now=cc.sample_at)
+  assert_eq(cc.pacing_rate(), Some(0.875))
+  recovery_sample(cc, delivered=66_000L, lost=0L)
+  assert_eq(cc.bandwidth(), 1.1)
+}
+
+///|
+test "a busy recovery window keeps headroom above its best sample, not just the last" {
+  let cc = busy_recovery()
+  for i in 0..<10 {
+    recovery_sample(cc, delivered=if i == 2 { 43_200L } else { 24_000L })
+  }
+  assert_eq(cc.bandwidth(), 0.72 * 1.25)
+  // Another nine intervals cannot take a second step down.
+  for _ in 0..<9 {
+    recovery_sample(cc, delivered=24_000L)
+  }
+  assert_eq(cc.bandwidth(), 0.72 * 1.25)
+}
+
+///|
+test "only consecutive loaded, timely recovery samples can lower the ProbeBw peak" {
+  for scenario in 0..<9 {
+    let cc = busy_recovery()
+    for _ in 0..<9 {
+      recovery_sample(cc)
+    }
+    match scenario {
+      0 => recovery_sample(cc, delivered=1200L, lost=200L)
+      1 => recovery_sample(cc, elapsed=120_001L)
+      2 => recovery_sample(cc, lost=0L)
+      3 => recovery_sample(cc, lost=22_000L)
+      4 => recovery_sample(cc, delivered=48_000L)
+      5 => cc.on_rtt(sample=95_000L, now=cc.sample_at)
+      6 => {
+        cc.on_ack(36_000L)
+        cc.on_sent(36_000L)
+      }
+      7 => {
+        cc.on_ack(35_000L)
+        recovery_sample(cc)
+        cc.on_sent(35_000L)
+      }
+      _ => {
+        cc.mode = ProbeRtt
+        recovery_sample(cc)
+        cc.mode = ProbeBw
+      }
+    }
+    recovery_sample(cc)
+    assert_eq(cc.bandwidth(), 1.0)
+  }
+}

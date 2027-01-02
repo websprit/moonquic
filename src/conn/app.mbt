@@ -30,6 +30,43 @@ pub extend Event with Eq::{not_equal, equal}
 pub extend Event with Debug::{to_repr}
 
 ///|
+/// §3.2: STOP_SENDING and MAX_STREAM_DATA also open the receive side
+/// of a peer bidi. Use normal stream admission without a Readable event.
+/// A late control for a released stream cannot bring it back.
+fn accept_bidi_control(
+  streams : @stream.Streams,
+  id : UInt64,
+) -> Bool raise @stream.Refused {
+  if !@stream.is_bidi(id) ||
+    @stream.is_local(id, server=streams.server) ||
+    streams.contains(id) {
+    return true
+  }
+  streams.accept(id, 0UL, b"", fin=false)
+  streams.contains(id)
+}
+
+///|
+fn Sender::on_stop_sending(
+  self : Sender,
+  streams : @stream.Streams,
+  events : Array[Event],
+  id : UInt64,
+  code : UInt64,
+) -> Unit raise @stream.Refused {
+  guard accept_bidi_control(streams, id) else { return }
+  if @stream.is_bidi(id) &&
+    !@stream.is_local(id, server=streams.server) &&
+    !self.sched.opened(id) {
+    // §3.5: the send side is Ready. Reset it even if the application
+    // has not seen the request yet. No byte credit has been consumed.
+    self.sched.opened.insert(id)
+    self.queue_control(ResetStream(id~, error_code=code, final_size=0UL))
+  }
+  events.push(Stopped(id, code))
+}
+
+///|
 /// What has happened on this connection since the last call, emptied by it.
 pub fn[A] Session::take_events(self : Session[A]) -> Array[Event] {
   let out = self.events.copy()
@@ -74,10 +111,31 @@ pub fn[A] Session::write(
 }
 
 ///|
+/// Report STREAM frame metadata as the sender builds each packet. The
+/// arguments are stream ID, byte offset, payload length, FIN, and whether
+/// this is a repeated transmission (including probes). The callback is
+/// synchronous and must not re-enter the connection. This observes packet
+/// construction only. Pass `None` to stop observing.
+pub fn[A] Session::set_stream_observer(
+  self : Session[A],
+  observer : ((UInt64, UInt64, Int32, Bool, Bool) -> Unit)?,
+) -> Unit {
+  self.sender.stream_observer = observer
+}
+
+///|
 /// How many bytes written to stream `id` the peer has not acknowledged, which is what an
 /// application paces itself by.
 pub fn[A] Session::buffered(self : Session[A], id : UInt64) -> UInt64 {
   self.sender.buffered(id)
+}
+
+///|
+/// Cumulative limit for server-initiated bidirectional streams. Before
+/// opening stream `4*n + 1`, the application's allocator must check this
+/// count exceeds `n`. Zero means the peer has granted no credit yet.
+pub fn[A] Session::max_server_bidi(self : Session[A]) -> UInt64 {
+  self.peer_max_bidi
 }
 
 ///|

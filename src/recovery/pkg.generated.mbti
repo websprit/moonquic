@@ -198,6 +198,7 @@ pub fn State::on_new_path(Self) -> Unit
 pub fn State::on_pto(Self) -> Unit
 pub fn State::on_sent(Self, Int64, at~ : Int64, size~ : Int64) -> Unit
 pub fn State::on_spurious_loss(Self, Int64, Int64) -> Unit
+pub fn State::on_stream_retry(Self, Int64, at~ : Int64, size~ : Int64) -> Unit
 pub fn State::outstanding(Self) -> Array[Int64]
 pub fn State::pacing_rate(Self) -> Double
 pub fn State::pto(Self) -> Int64

@@ -718,11 +718,65 @@ test "stream data written in two goes is sent as one run, and released as it is 
 test "abandoning a stream resets it and drops what was queued" {
   let s = Sender::new(1_000_000UL, 1_000_000UL, 1200L, 25000L, 1000L, 4UL)
   s.queue_stream(0UL, b"abcdefgh")
-  let _ = s.poll_send(1000L)
+  assert_true(s.poll_send(1000L).unwrap().1[0] is Stream(data=b"abcd", ..))
   s.abandon(0UL, 7UL)
   let (_, frames) = s.poll_send(1000L).unwrap()
-  assert_eq(frames, [ResetStream(id=0UL, error_code=7UL, final_size=8UL)])
+  assert_eq(frames, [ResetStream(id=0UL, error_code=7UL, final_size=4UL)])
   assert_eq(s.poll_send(1000L), None)
+}
+
+///|
+test "RESET_STREAM charges neither unsent bytes nor repeated transmissions" {
+  let s = Sender::new(4UL, 4UL, 1200L, 25000L, 1000L, 4UL)
+  let peer = @stream.Streams::new(4UL, 4UL, server=false)
+  s.queue_stream(3UL, b"abcdefgh")
+  s.queue_fin(3UL)
+  s.set_stream_priority(3UL, -3)
+  guard s.poll_send(1000L).unwrap().1[0] is Stream(data~, fin=false, ..) else {
+    fail("expected partial data")
+  }
+  peer.accept(3UL, 0UL, data, fin=false)
+  s.requeue(0L)
+  assert_true(s.poll_send(1001L).unwrap().1[0] is Stream(data=b"abcd", ..))
+  assert_eq(s.poll_send(1002L), None)
+  s.abandon(3UL, 42UL)
+  guard s.poll_send(1003L).unwrap().1[0] is ResetStream(final_size~, ..) else {
+    fail("expected a stream reset")
+  }
+  peer.on_reset(3UL, final_size)
+  assert_eq(final_size, 4UL)
+  assert_eq(s.sched.budget.connection(), 0UL)
+  assert_true(s.priorities is None)
+  assert_false(s.held.contains(3UL))
+}
+
+///|
+test "RESET_STREAM for an unsent stream leaves the entire connection budget" {
+  let s = Sender::new(4UL, 4UL, 1200L, 25000L, 1000L, 4UL)
+  s.queue_stream(3UL, b"abcdefgh")
+  s.queue_fin(3UL)
+  s.abandon(3UL, 9UL)
+  assert_eq(s.poll_send(0L).unwrap().1, [
+    ResetStream(id=3UL, error_code=9UL, final_size=0UL),
+  ])
+  assert_eq(s.sched.budget.connection(), 4UL)
+}
+
+///|
+test "RESET_STREAM keeps the final offset after FIN retires the scheduler entry" {
+  let s = Sender::new(8UL, 8UL, 1200L, 25000L, 1000L, 4UL)
+  s.queue_stream(3UL, b"abcdef")
+  s.queue_fin(3UL)
+  let _ = s.poll_send(0L)
+  assert_true(s.poll_send(1L).unwrap().1[0] is Stream(offset=4UL, fin=true, ..))
+  assert_false(s.sched.streams.contains(3UL))
+  s.on_ack(Ack(largest=0UL, delay=0UL, first_range=0UL, ranges=[]), 50000L)
+  assert_eq(s.buffered(3UL), 2UL)
+  s.abandon(3UL, 9UL)
+  assert_eq(s.poll_send(50001L).unwrap().1, [
+    ResetStream(id=3UL, error_code=9UL, final_size=6UL),
+  ])
+  assert_eq(s.sched.budget.connection(), 2UL)
 }
 
 ///|
